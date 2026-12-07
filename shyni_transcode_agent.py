@@ -74,7 +74,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 PROTOCOL_VERSION = 1
 # 이 파일이 공개된 곳. `update` 가 여기서 새 버전을 받는다.
 SOURCE_URL = os.environ.get(
@@ -99,6 +99,11 @@ WINDOWS_RUN_VALUE = "ShyniTranscodeAgent"
 # 서비스(Windows)로 도는 에이전트에게 다른 명령(configure·update·uninstall)이 남기는 요청 파일.
 RESTART_REQUEST = "restart.request"
 STOP_REQUEST = "stop.request"
+# 0.7.1: 관리자 화면의 "재시작"·"업데이트"(서버가 보내는 restart·update 명령). 업데이트는 위 SOURCE_URL 에서만
+# 받는다 — 서버는 무엇을 받을지 정하지 못한다. 기기 주인은 configure --remote-control off 로 끈다.
+# 다시 띄운 새 프로세스가 직전 원격 명령의 결과를 서버에 알리도록 이 환경 변수로 넘긴다.
+CONTROL_ENV = "SHYNI_AGENT_CONTROL"
+CONTROL_STATES = ("running", "latest", "updated", "restarted", "failed", "refused")
 AGENT_LOG = "agent.log"
 RUNNER_STATE_HEADER = "X-Shyni-Runner"
 AGENT_LOG_ROTATE_BYTES = 10 * 1024 * 1024
@@ -4737,7 +4742,13 @@ class Agent:
         self.proxy = SourceProxy(None, self.rclone)
         self.speech = SpeechService(self)
         self.running = True
-        self.restart_requested = False     # 서비스(Windows)로 돌 때 다른 명령이 다시 시작을 요청함
+        # 다시 시작 요청: Windows 서비스에 다른 명령(configure 등)이 남긴 요청, 또는 서버의 원격 재시작·업데이트.
+        self.restart_requested = False
+        self.restart_note = None           # 다시 띄운 프로세스가 서버에 알릴 원격 명령 결과
+        self.started_at = time.time()
+        self.control = inherited_control()  # 마지막 원격 명령의 결과(다시 시작 전의 것 포함)
+        self.control_lock = threading.Lock()
+        self.control_busy = False
 
     def total_slots(self) -> int:
         """이 기기가 동시에 돌릴 작업 수 — 붙어 있는 모든 서버를 합친 한도다."""
@@ -4767,6 +4778,9 @@ class Agent:
             "jobs": mine, "wait": wait,
             # 0.7.0: 음성 합성(책 읽어주기 서버 음성) 상태와 이 서버의 낭독 예약. 예전 서버는 무시한다.
             "speech": self.speech.report(link),
+            # 0.7.1: 원격 재시작·업데이트를 받는지, 마지막 원격 명령의 결과, 이 프로세스가 뜬 시각(초).
+            "remote_control": self.remote_control_allowed(), "control": self.control,
+            "started_at": int(self.started_at),
         }
 
     def handle(self, link, command: dict) -> None:
@@ -4776,6 +4790,9 @@ class Agent:
             return
         if kind == "warm":
             self.proxy.warm(link, command, getattr(self, "rclone_remotes", ()))
+            return
+        if kind in ("restart", "update"):
+            self.remote_control(link, kind)
             return
         if kind == "start":
             payload = command.get("job") if isinstance(command.get("job"), dict) else {}
@@ -4820,6 +4837,70 @@ class Agent:
         for job in jobs:
             job.stop()
         self.speech.drop_link(link)
+
+    # ── 원격 재시작·업데이트(0.7.1) ──────────────────────────────────
+    def remote_control_allowed(self) -> bool:
+        return str(self.config.data.get("remote_control") or "on") != "off"
+
+    def set_control(self, action: str, state: str, detail: str) -> None:
+        """마지막 원격 명령의 결과. 붙은 모든 서버에 알린다 — 재시작은 모든 서버의 작업을 끊기 때문이다.
+        어느 서버가 요청했는지는 다른 서버에 알리지 않는다(로그에만 남긴다)."""
+        self.control = {"action": action, "state": state, "detail": detail[:200], "at": int(time.time())}
+        # 걸려 있는 poll(최대 25초)을 기다리지 않고 바로 알린다 — 관리자가 버튼을 누르고 결과를 기다린다.
+        self.tell_others(None)
+
+    def remote_control(self, link, kind: str) -> None:
+        name = "재시작" if kind == "restart" else "업데이트"
+        if not self.remote_control_allowed():
+            log("%s 의 원격 %s 요청을 따르지 않습니다(이 기기에서 configure --remote-control off)" % (link.label, name))
+            self.set_control(kind, "refused", "이 기기에서 원격 제어를 껐습니다")
+            return
+        with self.control_lock:
+            if self.control_busy or not self.running:
+                return                                    # 앞 요청을 처리하는 중이다
+            self.control_busy = True
+        log("%s 에서 에이전트 %s 요청을 받았습니다" % (link.label, name))
+        if kind == "restart":
+            self.request_restart({"action": "restart", "state": "restarted",
+                                  "detail": "원격 요청으로 다시 시작했습니다", "at": int(time.time())})
+            return
+        self.set_control("update", "running", "새 버전을 확인하는 중")
+        threading.Thread(target=self._remote_update, name="update", daemon=True).start()
+
+    def _remote_update(self) -> None:
+        current = agent_file()
+        try:
+            staged, version = fetch_update(current)
+        except (AgentError, OSError) as exc:
+            log("업데이트 실패: %s" % exc)
+            self.set_control("update", "failed", "받지 못했습니다: %s" % exc)
+            self.control_busy = False
+            return
+        if version_key(version) <= version_key(__version__):
+            _remove_quietly(staged)
+            detail = ("이미 최신입니다(%s)" % __version__ if version_key(version) == version_key(__version__)
+                      else "공개 버전(%s)이 지금 버전(%s)보다 낮아 그대로 둡니다" % (version, __version__))
+            log("업데이트: " + detail)
+            self.set_control("update", "latest", detail)
+            self.control_busy = False
+            return
+        try:
+            os.replace(str(staged), str(current))
+        except OSError as exc:
+            _remove_quietly(staged)
+            log("업데이트 실패: 에이전트 파일을 바꾸지 못했습니다: %s" % exc)
+            self.set_control("update", "failed", "에이전트 파일을 바꾸지 못했습니다: %s" % exc)
+            self.control_busy = False
+            return
+        log("에이전트를 %s → %s 로 바꿨습니다. 다시 시작합니다." % (__version__, version))
+        self.request_restart({"action": "update", "state": "updated",
+                              "detail": "%s → %s" % (__version__, version), "at": int(time.time())})
+
+    def request_restart(self, note=None) -> None:
+        """하던 일을 정리하고 끝낸 뒤 같은 명령줄로 다시 뜬다(command_run → relaunch_agent)."""
+        self.restart_note = note
+        self.restart_requested = True
+        self.running = False
 
     def job_finished(self, job) -> None:
         with self.lock:
@@ -5167,8 +5248,69 @@ def command_run(args) -> int:
     finally:
         release_instance_lock(lock)
     if agent.restart_requested:
-        start_background_agent(config.home)
+        return relaunch_agent(config.home, background, agent.restart_note, code)
     return code
+
+
+def relaunch_agent(home: Path, background: bool, note, code: int) -> int:
+    """다시 시작 요청을 따른다: 같은 명령줄로 (바뀌었으면 새) 에이전트 파일을 다시 띄운다. macOS·Linux 는
+    이 프로세스를 바꿔 끼운다(exec) — PID 가 그대로라 launchd·systemd 서비스로 돌든 직접 실행했든 같다."""
+    if note:
+        os.environ[CONTROL_ENV] = json.dumps(note, ensure_ascii=False)
+    if WINDOWS:
+        if background:                                   # 시작 프로그램으로 도는 에이전트
+            start_background_agent(home)
+            return code
+        return subprocess.call(relaunch_command())       # 콘솔에서 직접 돌렸으면 같은 창에서 이어서
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+    os.execv(sys.executable, relaunch_command())
+    return code                                          # 닿지 않는다
+
+
+def relaunch_command() -> list:
+    """이 프로세스를 띄운 명령줄. 인터프리터 옵션(-u 등)은 남기고, 스크립트는 절대 경로로 적는다."""
+    original = list(getattr(sys, "orig_argv", None) or [])    # Python 3.10+
+    options = original[1:len(original) - len(sys.argv)] if len(original) > len(sys.argv) else []
+    return [sys.executable, *options, str(agent_file()), *sys.argv[1:]]
+
+
+def agent_file() -> Path:
+    return Path(__file__).resolve()
+
+
+def inherited_control():
+    """다시 뜨기 전 프로세스가 넘긴 원격 명령 결과. 한 번만 읽는다(ffmpeg 등 자식에게 넘기지 않는다)."""
+    raw = os.environ.pop(CONTROL_ENV, None)
+    try:
+        note = json.loads(raw) if raw else None
+    except ValueError:
+        return None
+    if not isinstance(note, dict) or note.get("state") not in CONTROL_STATES:
+        return None
+    return {"action": str(note.get("action") or "")[:20], "state": note["state"],
+            "detail": str(note.get("detail") or "")[:200], "at": int(note.get("at") or time.time())}
+
+
+def version_key(version: str) -> tuple:
+    """"0.7.1" → (0, 7, 1). 숫자가 아닌 꼬리(rc 등)는 버린다."""
+    parts = []
+    for item in str(version).strip().split("."):
+        digits = re.match(r"\d+", item)
+        if not digits:
+            break
+        parts.append(int(digits.group()))
+    return tuple(parts)
+
+
+def _remove_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
 
 
 # ══ 한 폴더에 에이전트 하나 · Windows 서비스 ══════════════════════════════
@@ -5362,6 +5504,7 @@ def command_status(args) -> int:
     slots = max(1, int(config.data["slots"])) if config.data.get("slots") else recommended_slots(caps)
     _describe(caps, config.data["ffmpeg"], slots, config.tmp_dir, usable_rclone_remotes(config.data))
     print("  음성 합성: %s" % describe_speech_config(config))
+    print("  원격 제어: %s" % describe_remote_control(config))
     if WINDOWS:
         print("  서비스   : %s, %s (로그: %s)" % (
             "시작 프로그램에 등록됨" if windows_autostart_command() else "등록 안 됨",
@@ -5396,13 +5539,24 @@ def command_configure(args) -> int:
         else:
             config.data.pop("slots", None)
     apply_speech_options(config, args)
+    if getattr(args, "remote_control", None) == "off":
+        config.data["remote_control"] = "off"
+    elif getattr(args, "remote_control", None) == "on":
+        config.data.pop("remote_control", None)
     config.save()
     print("저장했습니다.")
     print("  rclone   : %s" % (", ".join(usable_rclone_remotes(config.data)) or "쓰지 않음"))
     print("  총 슬롯  : %s" % (config.data.get("slots") or "추천값"))
     print("  음성 합성: %s" % describe_speech_config(config))
+    print("  원격 제어: %s" % describe_remote_control(config))
     _restart_service(config.home)
     return 0
+
+
+def describe_remote_control(config: Config) -> str:
+    if str(config.data.get("remote_control") or "on") == "off":
+        return "끔(configure --remote-control on 으로 켭니다)"
+    return "켬(관리자 화면의 재시작·업데이트를 따름 — 업데이트는 공개 저장소에서만 받음)"
 
 
 def apply_speech_options(config: Config, args) -> None:
@@ -5439,17 +5593,27 @@ def describe_speech_config(config: Config) -> str:
     return ", ".join(parts)
 
 
+def fetch_update(current: Path) -> tuple:
+    """공개 저장소의 에이전트를 current 옆(.new)에 받고, 받은 파일이 실행되는지 확인한다. (받은 파일, 그 버전)."""
+    staged = current.with_suffix(".new")
+    try:
+        _download(SOURCE_URL, staged)
+    except BaseException:
+        _remove_quietly(staged)
+        raise
+    output = _command_output([sys.executable, str(staged), "--version"], timeout=20)
+    if not output.startswith("shyni-transcode-agent "):
+        _remove_quietly(staged)
+        raise AgentError("받은 파일이 에이전트가 아닙니다: " + SOURCE_URL)
+    return staged, output.split()[-1]
+
+
 def command_update(args) -> int:
     """공개 저장소에서 새 에이전트 파일을 받아 바꿔 끼운다. 받은 파일이 실행되는지 먼저 확인한다."""
-    current = Path(__file__).resolve()
-    staged = current.with_suffix(".new")
-    _download(SOURCE_URL, staged)
-    version = _command_output([sys.executable, str(staged), "--version"], timeout=20)
-    if not version.startswith("shyni-transcode-agent "):
-        staged.unlink()
-        raise AgentError("받은 파일이 에이전트가 아닙니다: " + SOURCE_URL)
+    current = agent_file()
+    staged, version = fetch_update(current)
     os.replace(str(staged), str(current))
-    print("%s → %s" % (__version__, version.split()[-1]))
+    print("%s → %s" % (__version__, version))
     home = Path(args.dir).expanduser().resolve()
     if (platform.system() == "Linux" and _systemd_unit_path().is_file() and shutil.which("systemctl")
             and str(home) in _systemd_unit_path().read_text(encoding="utf-8", errors="replace")):
@@ -5722,6 +5886,8 @@ def main(argv=None) -> int:
     configure.add_argument("--speech-slots", type=int, help="이 기기가 받을 낭독자 수(0 이면 측정값으로)")
     configure.add_argument("--speech-backend", choices=("auto",) + SPEECH_BACKENDS,
                            help="음성 합성 추론 방식(기본 auto: GPU·CPU 를 재서 빠른 쪽)")
+    configure.add_argument("--remote-control", choices=("on", "off"),
+                           help="관리자 화면의 재시작·업데이트 따르기: on(기본) | off")
     configure.set_defaults(handler=command_configure)
     remove = with_dir("remove-server", "서버 하나와의 연결 지우기")
     remove.add_argument("--url", required=True, help="지울 Shyni 서버 주소")

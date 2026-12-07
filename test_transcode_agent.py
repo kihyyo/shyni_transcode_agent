@@ -1353,6 +1353,189 @@ class SharedSlotTests(unittest.TestCase):
                          ("https://two.example/transcode-agent/jobs/%s/source" % job_id(9), "Bearer b"))
 
 
+class RemoteControlTests(unittest.TestCase):
+    """0.7.1: the admin page's restart and update buttons. Updates come only from SOURCE_URL."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        config = agent.Config(self.home)
+        config.data.update({"ffmpeg": "/opt/ffmpeg", "slots": 2, "servers": [
+            {"url": "https://one.example", "token": "a", "runner_id": 1, "name": "box"},
+            {"url": "https://two.example", "token": "b", "runner_id": 7, "name": "box"},
+        ]})
+        self.saved = agent.detect_capabilities, agent.machine_info
+        agent.detect_capabilities = lambda ffmpeg, preference="auto": dict(CAPS)
+        agent.machine_info = lambda: {"os": "test"}
+        self.agent = agent.Agent(config)
+        self.one, self.two = self.agent.links
+        for link in self.agent.links:
+            link.api = FakeApi()
+        # 시험이 진짜 에이전트 파일을 바꾸지 않게 한다.
+        self.current = self.home / "agent" / "shyni_transcode_agent.py"
+        self.current.parent.mkdir()
+        self.current.write_text("old")
+        patcher = mock.patch.object(agent, "agent_file", return_value=self.current)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.agent.running = False
+        agent.detect_capabilities, agent.machine_info = self.saved
+        self.agent.proxy.server.shutdown()
+        self.tmp.cleanup()
+
+    def staged(self, version):
+        def fetch(current):
+            staged = current.with_suffix(".new")
+            staged.write_text("new " + version)
+            return staged, version
+        return fetch
+
+    def update(self, fetch):
+        with mock.patch.object(agent, "fetch_update", side_effect=fetch):
+            self.agent.handle(self.one, {"type": "update"})
+            deadline = time.monotonic() + 5
+            while self.agent.control_busy and self.agent.running and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+    def test_report_tells_every_server_whether_remote_control_is_on(self):
+        report = self.agent.report(self.two)
+        self.assertIs(report["remote_control"], True)
+        self.assertIsNone(report["control"])
+        self.assertAlmostEqual(report["started_at"], time.time(), delta=5)
+
+    def test_restart_stops_the_agent_for_a_relaunch(self):
+        self.agent.handle(self.one, {"type": "restart"})
+        self.assertFalse(self.agent.running)
+        self.assertTrue(self.agent.restart_requested)
+        self.assertEqual(self.agent.restart_note["state"], "restarted")
+        self.assertNotIn("one.example", json.dumps(self.agent.restart_note))   # 다른 서버에 요청한 곳을 알리지 않는다
+
+    def test_the_owner_can_refuse_remote_control(self):
+        self.agent.config.data["remote_control"] = "off"
+        for kind in ("restart", "update"):
+            with mock.patch.object(agent, "fetch_update") as fetch:
+                self.agent.handle(self.one, {"type": kind})
+            fetch.assert_not_called()
+            self.assertTrue(self.agent.running)
+            self.assertEqual(self.agent.control["state"], "refused")
+        self.assertIs(self.agent.report(self.one)["remote_control"], False)
+
+    def test_update_installs_a_newer_public_version_and_restarts(self):
+        self.update(self.staged("0.99.0"))
+        self.assertEqual(self.current.read_text(), "new 0.99.0")
+        self.assertFalse(self.current.with_suffix(".new").exists())
+        self.assertTrue(self.agent.restart_requested)
+        self.assertEqual(self.agent.restart_note["state"], "updated")
+        self.assertEqual(self.agent.restart_note["detail"], "%s → 0.99.0" % agent.__version__)
+
+    def test_update_keeps_the_same_or_an_older_version(self):
+        for version, words in ((agent.__version__, "이미 최신"), ("0.6.9", "낮아")):
+            for link in self.agent.links:
+                link.api.called = []
+            self.update(self.staged(version))
+            # 결과는 걸려 있는 poll 을 기다리지 않고 모든 서버에 바로 알린다.
+            deadline = time.monotonic() + 5
+            while (time.monotonic() < deadline
+                   and not all(getattr(link.api, "called", []) for link in self.agent.links)):
+                time.sleep(0.01)
+            for link in self.agent.links:
+                pushed = [body for method, path, body in link.api.called if path == "/transcode-agent/poll"]
+                self.assertEqual(pushed[-1]["wait"], 0)
+                self.assertTrue(any(body["control"]["state"] == "latest" for body in pushed))
+            self.assertTrue(self.agent.running)
+            self.assertEqual(self.current.read_text(), "old")
+            self.assertFalse(self.current.with_suffix(".new").exists())
+            self.assertEqual(self.agent.control["state"], "latest")
+            self.assertIn(words, self.agent.control["detail"])
+            self.assertFalse(self.agent.control_busy)        # 다음 요청을 받는다
+
+    def test_a_failed_update_is_reported_and_changes_nothing(self):
+        def broken(current):
+            raise agent.AgentError("HTTP 404: https://example")
+        self.update(broken)
+        self.assertEqual(self.agent.control["state"], "failed")
+        self.assertIn("HTTP 404", self.agent.control["detail"])
+        with mock.patch.object(agent.os, "replace", side_effect=PermissionError("읽기 전용")):
+            self.update(self.staged("0.99.0"))
+        self.assertEqual(self.agent.control["state"], "failed")
+        self.assertEqual(self.current.read_text(), "old")
+        self.assertFalse(self.current.with_suffix(".new").exists())
+        self.assertTrue(self.agent.running)
+
+    def test_a_second_request_while_updating_is_ignored(self):
+        started, release = threading.Event(), threading.Event()
+
+        def slow(current):
+            started.set()
+            release.wait(5)
+            raise agent.AgentError("x")
+        with mock.patch.object(agent, "fetch_update", side_effect=slow):
+            self.agent.handle(self.one, {"type": "update"})
+            self.assertTrue(started.wait(5))
+            self.agent.handle(self.two, {"type": "restart"})
+            self.assertTrue(self.agent.running)
+            release.set()
+            deadline = time.monotonic() + 5
+            while self.agent.control_busy and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(self.agent.control["state"], "failed")
+
+    def test_fetch_update_rejects_a_file_that_is_not_the_agent(self):
+        def download(url, target, redirects=5):
+            Path(target).write_text("<html>")
+        with mock.patch.object(agent, "_download", side_effect=download), \
+                mock.patch.object(agent, "_command_output", return_value=""):
+            with self.assertRaises(agent.AgentError):
+                agent.fetch_update(self.current)
+        self.assertFalse(self.current.with_suffix(".new").exists())
+        with mock.patch.object(agent, "_download", side_effect=download), \
+                mock.patch.object(agent, "_command_output", return_value="shyni-transcode-agent 0.9.0"):
+            staged, version = agent.fetch_update(self.current)
+        self.assertEqual((staged, version), (self.current.with_suffix(".new"), "0.9.0"))
+
+    def test_relaunch_runs_the_same_command_line_and_hands_over_the_result(self):
+        note = {"action": "update", "state": "updated", "detail": "0.7.1 → 0.7.2", "at": 1}
+        argv = [str(self.current), "run", "--dir", str(self.home)]
+        with mock.patch.object(agent.sys, "argv", argv), \
+                mock.patch.object(agent.sys, "orig_argv", ["python3", "-u"] + argv, create=True), \
+                mock.patch.dict(agent.os.environ, {}), \
+                mock.patch.object(agent, "WINDOWS", False), \
+                mock.patch.object(agent.os, "execv") as execv:
+            agent.relaunch_agent(self.home, False, note, 0)
+            self.assertEqual(execv.call_args[0][1],
+                             [agent.sys.executable, "-u", str(self.current), "run", "--dir", str(self.home)])
+            self.assertEqual(agent.inherited_control()["detail"], "0.7.1 → 0.7.2")
+            self.assertNotIn(agent.CONTROL_ENV, agent.os.environ)      # 한 번만 읽는다
+        with mock.patch.object(agent, "WINDOWS", True), \
+                mock.patch.dict(agent.os.environ, {}), \
+                mock.patch.object(agent, "start_background_agent", return_value=True) as background, \
+                mock.patch.object(agent.subprocess, "call", return_value=3) as call:
+            self.assertEqual(agent.relaunch_agent(self.home, True, None, 0), 0)
+            background.assert_called_once_with(self.home)
+            self.assertEqual(agent.relaunch_agent(self.home, False, None, 0), 3)    # 콘솔: 같은 창에서
+            call.assert_called_once()
+
+    def test_a_broken_handover_is_ignored(self):
+        for raw in ("{", "[]", '{"state": "hacked"}'):
+            with mock.patch.dict(agent.os.environ, {agent.CONTROL_ENV: raw}):
+                self.assertIsNone(agent.inherited_control())
+
+    def test_configure_turns_remote_control_off_and_on(self):
+        self.agent.config.save()
+        for value, saved in (("off", "off"), ("on", None)):
+            args = SimpleNamespace(dir=str(self.home), remote_control=value, slots=None, speech=None,
+                                   speech_slots=None, speech_backend=None, rclone_remote=None, rclone_config=None,
+                                   rclone=None, no_rclone=False)
+            with mock.patch.object(agent, "_restart_service"), \
+                    mock.patch.object(agent, "apply_rclone_options"), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                agent.command_configure(args)
+            self.assertEqual(agent.Config(self.home).data.get("remote_control"), saved)
+            self.assertIn("원격 제어: " + ("끔" if value == "off" else "켬"), out.getvalue())
+
+
 class RegisterApi:
     registered = []
     replaces = []

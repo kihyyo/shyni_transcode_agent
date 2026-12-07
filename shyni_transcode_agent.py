@@ -15,7 +15,7 @@ GitHub self-hosted runner 처럼 쓴다. Shyni 관리자 화면(설정 → 관�
     shyni_transcode_agent.py install --url https://shyni.example --token shr_… [--dir DIR]
     shyni_transcode_agent.py run [--dir DIR]
     shyni_transcode_agent.py status | update | uninstall [--dir DIR]
-    shyni_transcode_agent.py configure --rclone-remote NAME [--dir DIR]
+    shyni_transcode_agent.py configure --rclone-remote NAME | --speech auto|off [--dir DIR]
     shyni_transcode_agent.py remove-server --url URL [--dir DIR]
     shyni_transcode_agent.py service install|uninstall [--dir DIR]
 
@@ -33,7 +33,12 @@ macOS·Linux·Windows 에서 같은 파일이 돈다. 설치는 이 기기의 OS
 고르고, 로그인하면 자동으로 시작하게 등록한다(macOS LaunchAgent, Linux systemd, Windows 시작
 프로그램).
 
-파일 하나, 표준 라이브러리만 쓴다(Python 3.9+).
+책 읽어주기의 서버 음성(Supertonic 3)도 만들 수 있다(0.7.0). 서버 관리자가 러너별로 켜면 이 폴더의
+speech/ 에 전용 Python 3.12 와 고정한 추론 패키지·모델을 받아 별도 프로세스로 돌린다(Apple Silicon 은
+MLX GPU, Windows 는 NVIDIA 면 CUDA·그 밖의 GPU 는 DirectML, 그 밖에는 CPU — 실제로 재서 빠른 쪽). 이 기기에서 끄려면
+`configure --speech off`.
+
+파일 하나, 표준 라이브러리만 쓴다(Python 3.9+). 음성 합성의 추론만 따로 받은 Python 에서 돈다.
 """
 
 from __future__ import annotations
@@ -69,7 +74,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-__version__ = "0.6.7"
+__version__ = "0.7.0"
 PROTOCOL_VERSION = 1
 # 이 파일이 공개된 곳. `update` 가 여기서 새 버전을 받는다.
 SOURCE_URL = os.environ.get(
@@ -173,7 +178,9 @@ MODE_VIDEO = "video"    # 비디오 재인코딩(다운스케일/톤매핑)
 MODE_MUSIC = "music"    # 오디오 전용 파일의 음질(kbps) 변환
 VALID_MODES = {MODE_REMUX, MODE_AUDIO, MODE_VIDEO, MODE_MUSIC}
 MUSIC_BITRATE_KBPS = (320, 256, 192, 128)
-VIDEO_BITRATE_LADDER = [(2160, "16M"), (1440, "10M"), (1080, "6M"), (720, "3M"), (480, "1500k")]
+VIDEO_BITRATE_LADDER = [
+    (2160, "16M"), (1440, "10M"), (1080, "6M"), (720, "3M"), (480, "1500k"), (360, "800k"),
+]
 VIDEO_RESOLUTION_WIDTHS = {360: 640, 480: 854, 576: 1024, 720: 1280, 1080: 1920, 1440: 2560, 2160: 3840}
 TONEMAP_CHAIN = (
     "zscale=transfer=linear:npl=100,format=gbrpf32le,"
@@ -1013,11 +1020,14 @@ def build_transcode_args(
     dolby_vision: bool = False, video_codec=None, video_encoder: str = "libx264",
     vaapi_device=None, audio_stream_index=None, audio_language=None, audio_title=None,
     hw_decode=None, output_codec: str = "h264", audio_bitrate_kbps=None,
+    duration_ms=None, audio_sample_rate_hz=None,
 ) -> list:
     """progressive fMP4(표준 출력) 변환 명령. 업스케일은 하지 않고, HDR 은 SDR 로 톤매핑한다.
 
     output_codec 은 출력 코덱(h264|hevc|av1), video_encoder 는 그 코덱을 내는 이 기기의 인코더다.
-    audio_bitrate_kbps 를 주면 AAC 로 변환할 때 기본값(384k/192k) 대신 그 비트레이트를 쓴다."""
+    audio_bitrate_kbps 를 주면 AAC 로 변환할 때 기본값(384k/192k) 대신 그 비트레이트를 쓴다.
+    duration_ms 를 주면 start_ms 부터 그만큼만 만든다(이음 조각처럼 길이가 정해진 짧은 변환).
+    audio_sample_rate_hz 를 주면 AAC 로 변환할 때 그 샘플레이트로 낸다(예: 44100)."""
     if mode not in VALID_MODES:
         raise ValueError("unknown transcode mode: %s" % mode)
     if output_codec not in OUTPUT_CODECS:
@@ -1127,10 +1137,14 @@ def build_transcode_args(
             "-c:a", "aac", "-profile:a", "aac_low",
             "-b:a", bitrate, "-ac", str(channels),
         ]
+        if audio_sample_rate_hz:
+            args += ["-ar", str(int(audio_sample_rate_hz))]
     if audio_language:
         args += ["-metadata:s:a:0", "language=%s" % audio_language]
     if audio_title:
         args += ["-metadata:s:a:0", "title=%s" % audio_title]
+    if duration_ms and duration_ms > 0:
+        args += ["-t", "%.3f" % (duration_ms / 1000)]
     args += [
         "-sn", "-dn",
         "-movflags", FMP4_MOVFLAGS + ("+delay_moov" if audio_copy else ""),
@@ -1226,6 +1240,7 @@ def build_hls_args(
     subtitle=None, music_bitrate_kbps: int = 192, music_sample_rate_hz=None,
     segment_format: str = HLS_SEGMENT_MPEGTS, hw_decode=None,
     output_codec: str = "h264", audio_bitrate_kbps=None,
+    duration_ms=None, audio_sample_rate_hz=None,
 ) -> list:
     """HLS(event playlist) 변환 명령. 코덱·필터는 progressive 와 같고 출력 형식만 다르다."""
     if mode == MODE_MUSIC:
@@ -1251,6 +1266,7 @@ def build_hls_args(
         audio_language=audio_language, audio_title=audio_title,
         hw_decode=hw_decode, output_codec=output_codec,
         audio_bitrate_kbps=audio_bitrate_kbps,
+        duration_ms=duration_ms, audio_sample_rate_hz=audio_sample_rate_hz,
     )
     args = base[:base.index("-movflags")]
     if subtitle:
@@ -1339,7 +1355,8 @@ class Config:
         self.path = home / "config.json"
         self.data: dict = {}
         if self.path.is_file():
-            self.data = json.loads(self.path.read_text(encoding="utf-8"))
+            # 메모장·PowerShell 5 로 고치면 앞에 BOM 이 붙는다 — 그래도 읽는다.
+            self.data = json.loads(self.path.read_text(encoding="utf-8-sig"))
         if "servers" not in self.data and self.data.get("token"):
             # 0.2 까지는 서버 하나만 적었다 — 서버 목록으로 옮긴다.
             self.data["servers"] = [{
@@ -1719,6 +1736,9 @@ def clean_spec(raw: dict) -> dict:
         "output_codec": output_codec,
         # AAC 로 변환할 때의 비트레이트(낮은 화질 변환의 AAC 2.0 128k). 없으면 채널 수에 따른 기본값.
         "audio_bitrate_kbps": _int(raw.get("audio_bitrate_kbps"), 32, 640),
+        # 0.6.8: 정해진 길이만 만드는 변환(이음 조각)과 AAC 샘플레이트. 예전 서버는 보내지 않는다.
+        "duration_ms": _int(raw.get("duration_ms"), 1, 10 ** 9),
+        "audio_sample_rate_hz": _int(raw.get("audio_sample_rate_hz"), 8000, 192000),
     }
 
 
@@ -3068,6 +3088,7 @@ class Job(threading.Thread):
             audio_language=spec["audio_language"], audio_title=spec["audio_title"],
             hw_decode=self.hw_decode, output_codec=self.output_codec,
             audio_bitrate_kbps=spec["audio_bitrate_kbps"],
+            duration_ms=spec["duration_ms"], audio_sample_rate_hz=spec["audio_sample_rate_hz"],
         )
         if self.kind == "hls":
             subtitle = spec["subtitle"]
@@ -3321,6 +3342,1373 @@ class Job(threading.Thread):
 
 
 # ══ 에이전트 ══════════════════════════════════════════════════════════
+# ══ 음성 합성(책 읽어주기의 서버 음성) ════════════════════════════════
+# Shyni 서버의 책 읽어주기 "서버 음성"(Supertonic 3)을 이 기기에서 만든다. 서버 관리자가 러너별로 켜면
+# (관리자 화면 → 트랜스코더 → 러너의 "음성 합성") 이 폴더의 speech/ 에 전용 Python, 고정한 추론 패키지,
+# 모델(약 400MB)을 받아 두고 따로 프로세스(speech-worker)를 띄운다. 에이전트 본체는 계속 표준 라이브러리만
+# 쓴다. 서버도 같은 코드(SpeechEngine·speech_worker_main)로 자기 CPU 음성을 만든다 — 결과가 같다.
+#
+# 낭독자 한 명이 낭독 슬롯 하나를 예약(lease)하고, 문장마다 서버가 그 예약으로 요청한다. 슬롯은 이 기기가
+# 센다(여러 서버가 같이 쓴다): 예약을 받을지 이 에이전트가 정하고, poll 마다 총 슬롯과 다른 서버의 예약 수를
+# 알린다. 본문·계정은 남기지 않는다 — 문장은 메모리에서만 다루고 로그·파일에 쓰지 않으며, 서버는 계정 대신
+# 무작위 예약 번호만 보낸다.
+SPEECH_MODEL_REPOSITORY = "supertone-oss-archive/supertonic-3"
+SPEECH_MODEL_REVISION = "aafc6e32416a594460b32413efc49d7fe4ce6d46"
+# 모델 가중치: BigScience Open RAIL-M(LICENSE 를 함께 받는다).
+SPEECH_MODEL_FILES = {
+    "LICENSE": "0d944a9110fed9a9602d60e0423a272903e7bd21ab060490774efc77c2275e9f",
+    "onnx/duration_predictor.onnx": "c3eb91414d5ff8a7a239b7fe9e34e7e2bf8a8140d8375ffb14718b1c639325db",
+    "onnx/text_encoder.onnx": "c7befd5ea8c3119769e8a6c1486c4edc6a3bc8365c67621c881bbb774b9902ff",
+    "onnx/tts.json": "42078d3aef1cd43ab43021f3c54f47d2d75ceb4e75f627f118890128b06a0d09",
+    "onnx/unicode_indexer.json": "9bf7346e43883a81f8645c81224f786d43c5b57f3641f6e7671a7d6c493cb24f",
+    "onnx/vector_estimator.onnx": "883ac868ea0275ef0e991524dc64f16b3c0376efd7c320af6b53f5b780d7c61c",
+    "onnx/vocoder.onnx": "085de76dd8e8d5836d6ca66826601f615939218f90e519f70ee8a36ed2a4c4ba",
+    "voice_styles/F1.json": "bbdec6ee00231c2c742ad05483df5334cab3b52fda3ba38e6a07059c4563dbc2",
+    "voice_styles/F2.json": "7c722c6a72707b1a77f035d67f0d1351ba187738e06f7683e8c72b1df3477fc6",
+    "voice_styles/F3.json": "12f6ef2573baa2defa1128069cb59f203e3ab67c92af77b42df8a0e3a2f7c6ab",
+    "voice_styles/F4.json": "c2fa764c1225a76dfc3e2c73e8aa4f70d9ee48793860eb34c295fff01c2e032b",
+    "voice_styles/F5.json": "45966e73316415626cf41a7d1c6f3b4c70dbc1ba2bee5c1978ef0ce33244fc8d",
+    "voice_styles/M1.json": "e35604687f5d23694b8e91593a93eec0e4eca6c0b02bb8ed69139ab2ea6b0a5b",
+    "voice_styles/M2.json": "b76cbf62bac707c710cf0ae5aba5e31eea1a6339a9734bfae33ab98499534a50",
+    "voice_styles/M3.json": "ea1ac35ccb91b0d7ecad533a2fbd0eec10c91513d8951e3b25fbba99954e159b",
+    "voice_styles/M4.json": "ca8eefad4fcd989c9379032ff3e50738adc547eeb5e221b82593a6d7b3bac303",
+    "voice_styles/M5.json": "dd22b92740314321f8ae11c5e87f8dd60d060f15dd3a632b5adf77f471f77af2",
+}
+SPEECH_LANGUAGES = frozenset({
+    "en", "ko", "ja", "ar", "bg", "cs", "da", "de", "el", "es", "et", "fi", "fr", "hi", "hr", "hu",
+    "id", "it", "lt", "lv", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "tr", "uk", "vi", "na",
+})
+SPEECH_VOICES = ("F1", "F2", "F3", "F4", "F5", "M1", "M2", "M3", "M4", "M5")
+SPEECH_BASE_SPEED = 1.05          # 모델 자체의 "보통" 속도. 요청의 rate 1.0 이 여기에 맞는다.
+SPEECH_PAUSE_SEC = 0.3            # 한 요청 안에서 문장 조각 사이의 쉼
+SPEECH_MAX_TEXT = 600
+SPEECH_DEFAULT_STEPS = 5
+SPEECH_BACKENDS = ("mlx", "cuda", "directml", "openvino", "cpu")
+# CUDA 실행 공급자 설정. 문장마다 입력 길이가 달라 합성곱 알고리즘을 매번 다시 찾지 않게 한다(아래 실측 참고).
+SPEECH_CUDA_OPTIONS = {"device_id": 0, "cudnn_conv_algo_search": "HEURISTIC"}
+SPEECH_BACKEND_LABELS = {
+    "mlx": "Apple GPU (MLX)", "cuda": "NVIDIA GPU (CUDA)", "directml": "GPU (DirectML)",
+    "openvino": "Intel GPU (OpenVINO)", "cpu": "CPU (onnxruntime)",
+}
+# 낭독자 한 명이 쓰는 실시간 배수. 재생 속도 1배로 듣는 사람은 1초에 1초 분량을 쓰지만, 빠르게 듣는 사람
+# (최대 2배)과 문장 길이의 들쭉날쭉함을 감안해 두 배를 잡는다. 슬롯 = 측정한 처리량 ÷ 이 값.
+SPEECH_DEMAND = 2.0
+SPEECH_MAX_SLOTS = 16
+# 변환 작업이 음성 슬롯을 얼마나 줄이는지(변환 슬롯을 채운 비율에 곱한다). speech_slots_with_video.
+SPEECH_VIDEO_WEIGHT = {"cpu": 1.0, "mlx": 0.5, "cuda": 0.5, "directml": 0.5, "openvino": 0.5}
+SPEECH_LEASE_TTL_SEC = 90         # 마지막 문장 뒤 이만큼 지나면 예약이 풀린다(서버와 같은 값)
+SPEECH_REQUEST_TIMEOUT_SEC = 60
+SPEECH_RETRY_AFTER_SEC = 1800     # 준비에 실패하면 이만큼 뒤에 다시 시도한다
+SPEECH_WORKER_START_SEC = 900     # 모델 읽기·MLX 변환을 기다리는 시간
+SPEECH_MIN_FREE_BYTES = 1536 * 1024 * 1024
+# 시작할 때 잰 값은 그때 이 기기가 바빴으면 낮게(또는 높게) 나온다. 낭독·변환이 없는 동안 이만큼 지나면
+# 짧게 다시 재서 슬롯을 고친다 — 이 기기의 다른 일(앱·게임 등) 부하도 이렇게 반영된다.
+SPEECH_REMEASURE_SEC = 1800
+_SPEECH_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
+
+_SPEECH_EMOJI = re.compile(
+    "[\U0001f600-\U0001f64f\U0001f300-\U0001f5ff\U0001f680-\U0001f6ff\U0001f700-\U0001f77f"
+    "\U0001f780-\U0001f7ff\U0001f800-\U0001f8ff\U0001f900-\U0001f9ff\U0001fa00-\U0001fa6f"
+    "\U0001fa70-\U0001faff☀-⛿✀-➿\U0001f1e6-\U0001f1ff]+"
+)
+_SPEECH_REPLACEMENTS = {
+    "–": "-", "‑": "-", "—": "-", "_": " ", "“": '"', "”": '"', "‘": "'",
+    "’": "'", "´": "'", "`": "'", "[": " ", "]": " ", "|": " ", "/": " ", "#": " ",
+    "→": " ", "←": " ",
+}
+_SPEECH_SENTENCE_END = re.compile(r"(?<=[.!?。！？])\s+")
+
+
+def speech_language_for(text: str, requested=None) -> str:
+    """ko-KR 같은 BCP-47 힌트를 받는다. 없으면 글자로 짐작한다."""
+    code = str(requested or "").split("-")[0].lower()
+    if code in SPEECH_LANGUAGES:
+        return code
+    if re.search("[가-힣]", text):
+        return "ko"
+    if re.search("[぀-ヿ]", text):
+        return "ja"
+    if re.search(r"[A-Za-z]", text):
+        return "en"
+    return "na"
+
+
+def speech_normalize(text: str, lang: str) -> str:
+    """Supertone 의 참조 구현(MIT, github.com/supertone-oss-archive/supertonic py/helper.py)과 같은 입력."""
+    import unicodedata
+    text = _SPEECH_EMOJI.sub("", unicodedata.normalize("NFKD", text))
+    for old, new in _SPEECH_REPLACEMENTS.items():
+        text = text.replace(old, new)
+    text = re.sub("[♥☆♡©\\\\]", "", text)
+    for old, new in (("@", " at "), ("e.g.,", "for example, "), ("i.e.,", "that is, ")):
+        text = text.replace(old, new)
+    text = re.sub(r" ([,.!?;:'])", r"\1", text)
+    text = re.sub(r'"{2,}', '"', re.sub(r"'{2,}", "'", text))
+    text = re.sub(r"\s+", " ", text).strip()
+    if text and not re.search("[.!?;:,'\")\\]}…。」』】〉》›»]$", text):
+        text += "."
+    return "<%s>%s</%s>" % (lang, text, lang)
+
+
+def speech_chunks(text: str, lang: str) -> list:
+    """문장을 모델이 한 번에 다루기 좋은 길이까지 묶는다(더 긴 한 문장은 그대로 둔다)."""
+    limit = 120 if lang in ("ko", "ja") else 300
+    pieces = []
+    for paragraph in (part.strip() for part in re.split(r"\n\s*\n+", text.strip())):
+        current = ""
+        for sentence in _SPEECH_SENTENCE_END.split(paragraph) if paragraph else []:
+            if current and len(current) + len(sentence) + 1 > limit:
+                pieces.append(current)
+                current = ""
+            current = ("%s %s" % (current, sentence)).strip()
+        if current:
+            pieces.append(current)
+    return pieces
+
+
+class SpeechEngine:
+    """Supertonic 3 추론기. 추론 패키지(numpy·onnxruntime, Apple Silicon 은 mlx 까지)가 있는 Python 에서만
+    만든다 — 에이전트 본체가 아니라 speech-worker 프로세스와 Shyni 서버의 음성 작업자가 쓴다.
+
+    backend
+    - cpu: onnxruntime CPU(서버와 같은 방식).
+    - mlx: Apple GPU. 무거운 벡터 추정기(5단계 × 조건부·무조건부)와 보코더만 MLX 로 돌리고, 시간 길이
+      예측기와 텍스트 인코더는 onnxruntime 으로 돌린다. 공개 MLX 포트(ambassadia/supertonic-3-mlx, Apache-2.0)
+      는 텍스트 인코더 값이 원본과 달랐다(코사인 0.918). 이렇게 나누면 같은 잡음에서 onnxruntime 만 쓸 때와
+      출력이 같다(코사인 1.0000, 2026-12-07 실측). 문장 길이마다 그래프 모양이 달라 mx.compile 은 쓰지 않고,
+      잠재열을 패딩해 모양을 맞추는 것도 출력이 바뀌어 쓰지 않는다. MLX 는 만든 스레드에서만 돌아야 한다.
+    - cuda: NVIDIA GPU(onnxruntime-gpu + pip 의 CUDA·cuDNN). 지금은 Windows 만 받는다(Linux 는 시험할 기기가 없었다).
+    - directml: Windows 의 DirectX 12 GPU(NVIDIA·AMD·Intel). 한 세션을 동시에 돌리지 않는다.
+    - openvino: Intel GPU(Linux·Windows, OpenCL 런타임 필요).
+    """
+
+    def __init__(self, model_dir, backend: str = "cpu", steps: int = SPEECH_DEFAULT_STEPS, threads: int = 0,
+                 mlx_port=None):
+        import numpy as np
+        import onnxruntime as ort
+        if backend not in SPEECH_BACKENDS:
+            raise ValueError("unknown speech backend: %s" % backend)
+        self.np, self.backend, self.steps = np, backend, int(steps)
+        model_dir = Path(model_dir)
+        onnx_dir = model_dir / "onnx"
+        config = json.loads((onnx_dir / "tts.json").read_text(encoding="utf-8"))
+        self.indexer = json.loads((onnx_dir / "unicode_indexer.json").read_text(encoding="utf-8"))
+        self.sample_rate = config["ae"]["sample_rate"]
+        self.chunk_size = config["ae"]["base_chunk_size"] * config["ttl"]["chunk_compress_factor"]
+        self.latent_dim = config["ttl"]["latent_dim"] * config["ttl"]["chunk_compress_factor"]
+        cpu = ["CPUExecutionProvider"]
+        if backend == "cuda":
+            _speech_cuda_library_path()
+        accelerated = {
+            "cuda": [("CUDAExecutionProvider", dict(SPEECH_CUDA_OPTIONS))] + cpu,
+            # 내장·외장 GPU 가 같이 있는 기기(노트북 등)에서 고성능 GPU 를 고른다. 장치 번호 0 은 화면이 붙은 GPU 다.
+            "directml": [("DmlExecutionProvider", {"performance_preference": "high_performance",
+                                                   "device_filter": "gpu"})] + cpu,
+            "openvino": [("OpenVINOExecutionProvider", {"device_type": "GPU"})] + cpu,
+        }.get(backend)
+
+        def session(name, providers, threads_used):
+            options = ort.SessionOptions()
+            options.log_severity_level = 3
+            if threads_used:
+                options.intra_op_num_threads = threads_used
+            options.inter_op_num_threads = 1
+            if backend == "directml":
+                options.enable_mem_pattern = False
+                options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            created = ort.InferenceSession(str(onnx_dir / (name + ".onnx")), sess_options=options,
+                                           providers=providers)
+            wanted = providers[0][0] if isinstance(providers[0], tuple) else providers[0]
+            if created.get_providers()[0] != wanted:
+                raise RuntimeError("%s 를 쓸 수 없습니다(%s)" % (wanted, ", ".join(created.get_providers())))
+            return created
+
+        if backend == "mlx":
+            # 작은 두 모델은 CPU 로 — 스레드 둘이면 충분하다(문장마다 한 번씩).
+            self.duration = session("duration_predictor", cpu, 2)
+            self.encoder = session("text_encoder", cpu, 2)
+            self._init_mlx(model_dir, mlx_port)
+        else:
+            providers = accelerated or cpu
+            self.duration = session("duration_predictor", providers, threads)
+            self.encoder = session("text_encoder", providers, threads)
+            self.estimator = session("vector_estimator", providers, threads)
+            self.vocoder = session("vocoder", providers, threads)
+        self.voices = {}
+        for voice in SPEECH_VOICES:
+            style = json.loads((model_dir / "voice_styles" / (voice + ".json")).read_text(encoding="utf-8"))
+            self.voices[voice] = tuple(
+                np.array(style[key]["data"], dtype=np.float32).reshape(style[key]["dims"])
+                for key in ("style_ttl", "style_dp"))
+
+    def _init_mlx(self, model_dir: Path, port_dir) -> None:
+        if not port_dir:
+            raise RuntimeError("MLX 포트 위치가 없습니다")
+        if str(port_dir) not in sys.path:
+            sys.path.insert(0, str(port_dir))
+        import mlx.core as mx
+        from supertonic_3_mlx.pipeline import SupertonicMLXPipeline
+        self.mx = mx
+        # 공식 ONNX 가중치를 그 자리에서 MLX 배치로 옮긴다(받는 가중치는 공식 파일 하나뿐).
+        pipeline = SupertonicMLXPipeline._from_onnx(model_dir)
+        self.mlx_estimator = pipeline.vector_estimator
+        self.mlx_vocoder = pipeline.vocoder
+        self.mlx_cond = float(pipeline.vector_estimator.CFG_COND_SCALE)
+        self.mlx_uncond = float(pipeline.vector_estimator.CFG_UNCOND_SCALE)
+
+    def _ids(self, text: str):
+        np = self.np
+        values = [self.indexer[ord(char)] if ord(char) < len(self.indexer) else -1 for char in text]
+        return np.array([values], dtype=np.int64), np.ones((1, 1, len(values)), dtype=np.float32)
+
+    def _piece(self, text: str, lang: str, voice: str, speed: float):
+        np = self.np
+        style_ttl, style_dp = self.voices[voice]
+        ids, mask = self._ids(speech_normalize(text, lang))
+        duration, = self.duration.run(None, {"text_ids": ids, "style_dp": style_dp, "text_mask": mask})[:1]
+        duration = duration / speed
+        embedding, = self.encoder.run(None, {"text_ids": ids, "style_ttl": style_ttl, "text_mask": mask})[:1]
+        samples = int(duration[0] * self.sample_rate)
+        latent_len = max(1, (samples + self.chunk_size - 1) // self.chunk_size)
+        latent = np.random.default_rng().standard_normal((1, self.latent_dim, latent_len)).astype(np.float32)
+        if self.backend == "mlx":
+            wav = self._denoise_mlx(latent, embedding, style_ttl, mask)
+        else:
+            latent_mask = np.ones((1, 1, latent_len), dtype=np.float32)
+            total = np.array([self.steps], dtype=np.float32)
+            for step in range(self.steps):
+                latent, = self.estimator.run(None, {
+                    "noisy_latent": latent, "text_emb": embedding, "style_ttl": style_ttl, "text_mask": mask,
+                    "latent_mask": latent_mask, "current_step": np.array([step], dtype=np.float32),
+                    "total_step": total,
+                })[:1]
+            wav = self.vocoder.run(None, {"latent": latent})[0][0]
+        return wav[:samples]
+
+    def _denoise_mlx(self, latent, embedding, style_ttl, mask):
+        mx, ve = self.mx, self.mlx_estimator
+        emb, style, text_mask = mx.array(embedding), mx.array(style_ttl), mx.array(mask)
+        batch = (1,)
+        text_uncond = mx.broadcast_to(ve.uncond_masker.text_special_token, batch + tuple(emb.shape[1:]))
+        key_uncond = mx.broadcast_to(ve.uncond_masker.style_key_special_token, batch + tuple(style.shape[1:]))
+        value_uncond = mx.broadcast_to(ve.uncond_masker.style_value_special_token, batch + tuple(style.shape[1:]))
+        text_mask_2 = mx.concatenate([text_mask, text_mask], axis=0)
+        text_kv, style_kv = ve.precompute_cross_kv(
+            mx.concatenate([emb, text_uncond], axis=0), mx.concatenate([style, key_uncond], axis=0),
+            mx.concatenate([style, value_uncond], axis=0), text_mask_2,
+        )
+        x = mx.array(latent)
+        latent_mask = mx.ones((1, 1, x.shape[2]), dtype=x.dtype)
+        latent_mask_2 = mx.concatenate([latent_mask, latent_mask], axis=0)
+        total = mx.array([float(self.steps)])
+        for step in range(self.steps):
+            t_norm = mx.array([float(step)]) / total
+            doubled = mx.concatenate([x, x], axis=0)
+            velocity = ve.velocity_cached(doubled, latent_mask_2, text_mask_2,
+                                          mx.concatenate([t_norm, t_norm]), text_kv, style_kv)
+            combined = self.mlx_cond * velocity[:1] - self.mlx_uncond * velocity[1:]
+            x = x + combined / total.reshape(-1, 1, 1)
+            mx.eval(x)
+        wav = self.mlx_vocoder(x)
+        mx.eval(wav)
+        return self.np.array(wav.astype(mx.float32))[0]
+
+    def synthesize(self, text: str, lang: str, voice: str, rate: float):
+        """그 글의 모노 float32 PCM. 문장 조각 사이에는 짧은 쉼을 넣는다."""
+        np = self.np
+        speed = SPEECH_BASE_SPEED * rate
+        silence = np.zeros(int(SPEECH_PAUSE_SEC * self.sample_rate), dtype=np.float32)
+        parts = []
+        for piece in speech_chunks(text, lang):
+            if parts:
+                parts.append(silence)
+            parts.append(self._piece(piece, lang, voice, speed))
+        return np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
+
+
+def speech_encode(samples, sample_rate: int, ffmpeg: str = "ffmpeg") -> tuple:
+    """MP3 64kbps(문장당 약 8KB/s — 모바일 데이터에 맞춤). ffmpeg 로 못 만들면 WAV."""
+    import numpy as np
+    pcm = (np.clip(samples, -1, 1) * 32767).astype("<i2").tobytes()
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "s16le", "-ar", str(sample_rate), "-ac", "1",
+             "-i", "pipe:0", "-c:a", "libmp3lame", "-b:a", "64k", "-f", "mp3", "pipe:1"],
+            input=pcm, capture_output=True, timeout=30, check=True, **POPEN_FLAGS)
+        if result.stdout:
+            return result.stdout, "audio/mpeg"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    import io
+    import wave
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(sample_rate)
+        output.writeframes(pcm)
+    return buffer.getvalue(), "audio/wav"
+
+
+def _speech_cuda_library_path() -> None:
+    """pip 로 받은 CUDA·cuDNN(nvidia-* 패키지)을 찾게 한다. onnxruntime 의 preload_dlls 는 주 DLL 만 올리고, cuDNN 9 는
+    하위 라이브러리(cudnn_engines_tensor_ir64_9.dll 등)를 PATH 에서 다시 찾는다 — 없으면 합성곱이 cuDNN 프런트엔드 오류로
+    느린 길로 돌아 실시간 6.8배에 그쳤고, 넣자 16배였다(RTX 3060 Ti, 2026-12-07)."""
+    import onnxruntime as ort
+    if WINDOWS:
+        try:
+            import nvidia
+            folders = [str(item / "bin") for base in nvidia.__path__ for item in Path(base).iterdir()
+                       if (item / "bin").is_dir()]
+        except (ImportError, OSError):
+            folders = []
+        if folders:
+            os.environ["PATH"] = os.pathsep.join(folders + [os.environ.get("PATH", "")])
+            for folder in folders:
+                os.add_dll_directory(folder)
+    if hasattr(ort, "preload_dlls"):
+        ort.preload_dlls()
+
+
+class _SpeechExecutor:
+    """추론을 도는 스레드들. GPU(특히 MLX)는 만든 스레드에서만 돌아야 하므로 추론기를 첫 스레드에서 만들고,
+    GPU 는 스레드 하나로 차례로 돌린다. CPU 는 스레드 여럿이 같은 onnxruntime 세션을 같이 쓴다."""
+
+    def __init__(self, factory, threads: int):
+        self.jobs = queue.Queue()
+        self.engine = None
+        ready = threading.Event()
+        failure = []
+
+        def first():
+            try:
+                self.engine = factory()
+            except BaseException as exc:          # 모델·장치 오류는 시작 실패로 알린다
+                failure.append(exc)
+            ready.set()
+            if not failure:
+                self._loop()
+
+        threading.Thread(target=first, name="speech-0", daemon=True).start()
+        ready.wait()
+        if failure:
+            raise failure[0]
+        for index in range(1, max(1, threads)):
+            threading.Thread(target=self._loop, name="speech-%d" % index, daemon=True).start()
+
+    def _loop(self) -> None:
+        while True:
+            function, args, done, box = self.jobs.get()
+            try:
+                box.append((True, function(self.engine, *args)))
+            except Exception as exc:
+                box.append((False, exc))
+            done.set()
+
+    def run(self, function, *args, timeout: float = SPEECH_REQUEST_TIMEOUT_SEC):
+        done, box = threading.Event(), []
+        self.jobs.put((function, args, done, box))
+        if not done.wait(timeout):
+            raise TimeoutError("음성 합성이 %d초 안에 끝나지 않았습니다" % timeout)
+        ok, value = box[0]
+        if not ok:
+            raise value
+        return value
+
+
+# 시작할 때 재는 문장(이 에이전트가 지은 글). 짧은 것·긴 것을 섞는다.
+SPEECH_SAMPLE_TEXTS = (
+    "잠시 후 낭독을 시작합니다.",
+    "아침 햇살이 창가에 닿자 고양이는 기지개를 켜고 천천히 방 안을 둘러보았다.",
+    "그는 오래된 공책을 펼쳐 지난여름에 적어 둔 메모를 하나씩 소리 내어 읽기 시작했다.",
+    "\"오늘은 어디로 갈까?\" 아이가 물었다.",
+    "비가 그친 골목에는 젖은 흙냄새가 번졌고, 멀리서 자전거 종소리가 들려왔다.",
+    "도서관 맨 안쪽 서가에는 아무도 찾지 않는 지도책 한 권이 꽂혀 있었다.",
+)
+
+
+def speech_worker_main(argv=None, *, prefix: str = "[supertonic]") -> int:
+    """음성 작업자: loopback 에서 /health·/synthesize 를 낸다. 에이전트는 무작위 포트와 토큰(환경 변수
+    SHYNI_SPEECH_TOKEN)으로 띄우고, Shyni 서버는 고정 포트로 띄운다(app/ops/supertonic_worker.py)."""
+    parser = argparse.ArgumentParser(prog="speech-worker")
+    parser.add_argument("--models", required=True, type=Path)
+    parser.add_argument("--port", type=int, default=int(os.getenv("SHYNI_SUPERTONIC_PORT", "7712")))
+    parser.add_argument("--steps", type=int, default=SPEECH_DEFAULT_STEPS)
+    parser.add_argument("--slots", type=int, default=1, help="동시에 돌릴 추론 수(GPU 는 늘 1)")
+    parser.add_argument("--threads", type=int, default=0)
+    parser.add_argument("--backend", default="cpu", choices=SPEECH_BACKENDS)
+    parser.add_argument("--mlx-port", type=Path)
+    parser.add_argument("--ffmpeg", default="ffmpeg")
+    parser.add_argument("--exit-with-parent", action="store_true",
+                        help="표준 입력이 닫히면 끝낸다(Windows 는 무시 — 작업 개체가 끝낸다)")
+    args = parser.parse_args(argv)
+    token = os.environ.get("SHYNI_SPEECH_TOKEN") or ""
+    gpu = args.backend != "cpu"
+    parallel = 1 if gpu else max(1, args.slots)
+    threads = args.threads or (0 if gpu else max(1, (os.cpu_count() or 2) // parallel))
+    # Windows 에서는 표준 입력을 읽는 스레드가 있으면 작업자가 추론 패키지를 읽다 멈췄다(2026-12-07 재현, CPU 0.3초에서
+    # 정지). 그곳에서는 에이전트가 작업 개체로 묶어 두므로 에이전트가 끝나면 OS 가 이 프로세스도 끝낸다.
+    if args.exit_with_parent and not WINDOWS:
+        def watch_parent():
+            try:
+                while sys.stdin.read(1):
+                    pass
+            except (OSError, ValueError):
+                pass
+            os._exit(0)
+        threading.Thread(target=watch_parent, daemon=True).start()
+
+    executor = _SpeechExecutor(
+        lambda: SpeechEngine(args.models, args.backend, args.steps, threads, args.mlx_port), parallel)
+    sample_rate = executor.engine.sample_rate
+
+    def synthesize(engine, text, lang, voice, rate):
+        started = time.monotonic()
+        samples = engine.synthesize(text, lang, voice, rate)
+        return samples, time.monotonic() - started
+
+    # 시작할 때 한 번 돌려 세션을 데우고, 슬롯 하나가 듣는 속도를 따라가는지 알린다(1보다 크면 빠르다).
+    started = time.monotonic()
+    sample, _ = executor.run(synthesize, SPEECH_SAMPLE_TEXTS[0] + " " + SPEECH_SAMPLE_TEXTS[1], "ko",
+                             SPEECH_VOICES[0], 1.0, timeout=SPEECH_WORKER_START_SEC)
+    realtime = round(len(sample) / sample_rate / max(0.001, time.monotonic() - started), 2)
+    print("%s benchmark: %sx realtime per slot at %d steps (%s)" % (prefix, realtime, args.steps, args.backend),
+          flush=True)
+    # 예약은 앞단(서버의 API·에이전트)이 센다. 이 한도는 그 계산을 건너뛴 요청에서 기기를 지킬 뿐이다.
+    capacity = threading.BoundedSemaphore(max(parallel, args.slots))
+    health = {"ready": True, "steps": args.steps, "slots": args.slots, "voices": list(SPEECH_VOICES),
+              "realtime_factor": realtime, "backend": args.backend, "parallel": parallel}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _json(self, status: int, value: dict) -> None:
+            body = json.dumps(value).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _allowed(self) -> bool:
+            if token and not secrets.compare_digest(self.headers.get("X-Speech-Token") or "", token):
+                self._json(403, {"detail": "forbidden"})
+                return False
+            return True
+
+        def do_GET(self):
+            if not self._allowed():
+                return
+            if self.path != "/health":
+                return self._json(404, {"detail": "not found"})
+            self._json(200, health)
+
+        def do_POST(self):
+            if not self._allowed():
+                return
+            if self.path != "/synthesize":
+                return self._json(404, {"detail": "not found"})
+            try:
+                request = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 16384)))
+                text = str(request.get("text") or "").strip()[:SPEECH_MAX_TEXT]
+                voice = request.get("voice") if request.get("voice") in SPEECH_VOICES else SPEECH_VOICES[0]
+                rate = min(2.0, max(0.5, float(request.get("rate") or 1.0)))
+                lang = speech_language_for(text, request.get("lang"))
+            except (ValueError, TypeError, AttributeError):
+                return self._json(400, {"detail": "invalid request"})
+            if not text:
+                return self._json(400, {"detail": "empty text"})
+            if not capacity.acquire(timeout=30):
+                return self._json(503, {"detail": "busy"})
+            try:
+                samples, took = executor.run(synthesize, text, lang, voice, rate)
+                audio, content_type = speech_encode(samples, sample_rate, args.ffmpeg)
+            except Exception as error:    # 망가진 입력 하나로 작업자가 죽지 않게. 본문은 남기지 않는다.
+                return self._json(500, {"detail": "synthesis failed: %s" % type(error).__name__})
+            finally:
+                capacity.release()
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(audio)))
+            self.send_header("X-Speech-Duration-Ms", str(int(len(samples) * 1000 / sample_rate)))
+            self.send_header("X-Synthesis-Ms", str(int(took * 1000)))
+            self.end_headers()
+            self.wfile.write(audio)
+
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    server.daemon_threads = True
+    print("%s ready on 127.0.0.1:%d (steps=%d, slots=%d, threads=%d, backend=%s)" % (
+        prefix, server.server_address[1], args.steps, args.slots, threads, args.backend), flush=True)
+    print(json.dumps({"speech_worker": True, "port": server.server_address[1], **health}), flush=True)
+    server.serve_forever()
+    return 0
+
+
+# ── 음성 합성 런타임(에이전트 쪽, 표준 라이브러리만) ─────────────────────
+# 추론 패키지는 이 기기의 Python 과 상관없이 고정한 Python 3.12(python-build-standalone)에 설치한다 —
+# 맥 기본 Python 3.9 는 지금 onnxruntime·MLX 가 지원하지 않고, 기기마다 다른 Python 에 섞이지 않게.
+SPEECH_PYTHON_RELEASE = "20261124"
+SPEECH_PYTHON_VERSION = "3.12.16"
+SPEECH_PYTHON_BUILDS = {
+    ("Darwin", "arm64"): ("aarch64-apple-darwin",
+                          "9d6d9d0d85feda3f9cb4eb3e048f0fed21ed280feda087927eaa4fbc7124826f"),
+    ("Darwin", "x86_64"): ("x86_64-apple-darwin",
+                           "6d7ef4efa1adf65f312e6e865040ce03ef8a4bd7e1b45415193295c9ffc0dbdd"),
+    ("Linux", "x86_64"): ("x86_64-unknown-linux-gnu",
+                          "7e1adaea26c959d13aa1120be1ae62a1ea1bb52adcb382679fffe9217e22adff"),
+    ("Linux", "aarch64"): ("aarch64-unknown-linux-gnu",
+                           "518e24b37e356775d82d5609cd9d48e27e211381a39ae416381ba696bf76c25c"),
+    ("Windows", "AMD64"): ("x86_64-pc-windows-msvc",
+                           "96694b50dcfde13d56e40346ddaa552a9cd650290e9b933cecf83c1d82226960"),
+}
+SPEECH_PYTHON_URL = ("https://github.com/astral-sh/python-build-standalone/releases/download/%s/"
+                     "cpython-%s+%s-%s-install_only_stripped.tar.gz")
+# 설치할 패키지 — 버전과 휠 해시를 고정한다(pip --require-hashes --no-deps). 해시는 지원하는 플랫폼의
+# Python 3.12 휠을 모두 적는다. onnxruntime 의 나머지 의존성(coloredlogs 등)은 추론에 쓰지 않는다.
+SPEECH_WHEELS = {
+    "numpy==2.3.4": (
+        "c2f91f496a87235c6aaf6d3f3d89b17dba64996abadccb289f48456cff931ca9",   # macOS 11 arm64
+        "f77e5b3d3da652b474cc80a14084927a5e86a5eccf54ca8ca5cbd697bf7f2667",   # macOS 14 arm64
+        "ef1b5a3e808bc40827b5fa2c8196151a4c5abe110e1726949d7abddfe5c7ae11",   # macOS 10.13 x86_64
+        "8ab1c5f5ee40d6e01cbe96de5863e39b215a4d24e7d007cad56c7184fdf4aeef",   # macOS 14 x86_64
+        "4121c5beb58a7f9e6dfdee612cb24f4df5cd4db6e8261d7f4d7450a997a65d6a",   # Linux x86_64
+        "77b84453f3adcb994ddbd0d1c5d11db2d6bda1a2b7fd5ac5bd4649d6f5dc682e",   # Linux aarch64
+        "985f1e46358f06c2a09921e8921e2c98168ed4ae12ccd6e5e87a4f1857923f32",   # Windows
+    ),
+    "onnxruntime==1.23.2": (
+        "b8f029a6b98d3cf5be564d52802bb50a8489ab73409fa9db0bf583eabb7c2321",   # macOS arm64
+        "218295a8acae83905f6f1aed8cacb8e3eb3bd7513a13fe4ba3b2664a19fc4a6b",   # macOS x86_64
+        "0f9b4ae77f8e3c9bee50c27bc1beede83f786fe1d52e99ac85aa8d65a01e9b77",   # Linux x86_64
+        "76ff670550dc23e58ea9bc53b5149b99a44e63b34b524f7b8547469aaa0dcb8c",   # Linux aarch64
+        "25de5214923ce941a3523739d34a520aac30f21e631de53bba9174dc9c004435",   # Windows
+    ),
+    "onnxruntime-directml==1.24.4": (
+        "f2ecb68b7b7b259d2ef3112ae760149f9b5a1e7c0fbb73d539da6250a648a614",   # Windows
+    ),
+    "onnxruntime-openvino==1.24.1": (
+        "d617fac2f59a6ab5ea59a788c3e1592240a129642519aaeaa774761dfe35150e",   # Linux x86_64
+        "f186335a9c9b255633275290da7521d3d4d14c7773fee3127bfa040234d3fa5a",   # Windows
+    ),
+    "mlx==0.32.4": (
+        "ff1d7be54758ea3a875b8fe54eff13bed17ad9566505e301f5d7851bf869680f",   # macOS 14
+        "f0604cb3015091f285c79c7b7dbfcabcfa9948248728c7bab6e0263513c3d3fe",   # macOS 15
+        "7928869076db6267ab3ebdb253b2c80be1e738b3032c783170bd1d59d460c578",   # macOS 26
+    ),
+    "mlx-metal==0.32.4": (
+        "8019b2db622599267d66cc168b2f0dbf5af929790a6c3b3913e00eabc42a7947",
+        "9f0a3cc26d89724434d9684932fc6f3e4e83669d2a895d858ed2c8a55eb84e8b",
+        "514df92d41a286895d2564b4b18f4da45096bd7a4a0c47e1042f345ad5a7f936",
+    ),
+    # Windows NVIDIA(CUDA 12 + cuDNN 9). 합계 약 1.9GB — RTX 3060 Ti 에서 DirectML 7.2배·CPU 7.1배 대 16배(2026-12-07).
+    "onnxruntime-gpu==1.23.2": ("fe925a84b00e291e0ad3fac29bfd8f8e06112abc760cdc82cb711b4f3935bd95",),
+    "nvidia-cuda-runtime-cu12==12.9.79": ("8e018af8fa02363876860388bd10ccb89eb9ab8fb0aa749aaf58430a9f7c4891",),
+    "nvidia-cublas-cu12==12.9.2.10": ("623f43027d40d44ceadf0043f002bd25cf353e8f13ce90b9a87057019f560661",),
+    "nvidia-cudnn-cu12==9.29.0.40": ("69e3b98a4307d9981cdb9503e252a9c7d1d760ded838b5728db98b714ba97088",),
+    "nvidia-cufft-cu12==11.4.1.4": ("8e5bfaac795e93f80611f807d42844e8e27e340e0cde270dcb6c65386d795b80",),
+    "nvidia-curand-cu12==10.3.10.19": ("e8129e6ac40dc123bd948e33d3e11b4aa617d87a583fa2f21b3210e90c743cde",),
+    "nvidia-cuda-nvrtc-cu12==12.9.86": ("72972ebdcf504d69462d3bcd67e7b81edd25d0fb85a2c46d3ea3517666636349",),
+    "nvidia-nvjitlink-cu12==12.9.86": ("cc6fcec260ca843c10e34c936921a1c426b351753587fdd638e8cff7b16bb9db",),
+    # MLX 포트가 공식 ONNX 가중치를 읽을 때만 쓴다.
+    "onnx==1.23.2": ("1b8680ce1e6a9a4736374a9dce4de14ea8ee05e0dccf0784a78a6e5646bdc1f6",),
+    "protobuf==7.36.2": ("cbc70b17ee27e28894c7fee8bb04be1abead49e936bc70eb60052531eee2079e",),
+    "ml-dtypes==0.6.0": ("5359c588cc62de6f78d7430f06b65853d884955494d86d6ad90b6dd64a3f3a08",),
+    "typing-extensions==4.16.0": ("481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",),
+}
+# 기기에 까는 패키지 묶음. 묶음마다 CPU 추론도 된다(GPU 가 CPU 보다 느리면 CPU 를 쓴다).
+SPEECH_PACKAGE_SETS = {
+    "cpu": ("numpy==2.3.4", "onnxruntime==1.23.2"),
+    "mlx": ("numpy==2.3.4", "onnxruntime==1.23.2", "mlx==0.32.4", "mlx-metal==0.32.4", "onnx==1.23.2",
+            "protobuf==7.36.2", "ml-dtypes==0.6.0", "typing-extensions==4.16.0"),
+    "directml": ("numpy==2.3.4", "onnxruntime-directml==1.24.4"),
+    "cuda": ("numpy==2.3.4", "onnxruntime-gpu==1.23.2", "nvidia-cuda-runtime-cu12==12.9.79",
+             "nvidia-cublas-cu12==12.9.2.10", "nvidia-cudnn-cu12==9.29.0.40", "nvidia-cufft-cu12==11.4.1.4",
+             "nvidia-curand-cu12==10.3.10.19", "nvidia-cuda-nvrtc-cu12==12.9.86", "nvidia-nvjitlink-cu12==12.9.86"),
+    "openvino": ("numpy==2.3.4", "onnxruntime-openvino==1.24.1"),
+}
+# Apple Silicon 에서 쓰는 공개 MLX 포트(Apache-2.0, 코드만 받는다 — 가중치는 위 공식 ONNX 파일).
+SPEECH_MLX_PORT_REPOSITORY = "ambassadia/supertonic-3-mlx"
+SPEECH_MLX_PORT_REVISION = "5112afb02b455ebb00bc6bc3cb181d29d82a8cc3"
+SPEECH_MLX_PORT_FILES = {
+    "LICENSE-CODE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "NOTICE": "824355699004fff8fda81cd53bc86d590fe2cf7f895e9d28ba43f41b439809a2",
+    "src/supertonic_3_mlx/__init__.py": "4d77cedaad18db2f259ecc5afcd7eaf082331d5a5574cb7dfb891bd30a82975d",
+    "src/supertonic_3_mlx/_config.py": "bcc97864e32c49e70ecd470cb80d69f87f6015d6370ae90c64d4b972147731eb",
+    "src/supertonic_3_mlx/_nn_wrappers.py": "f39a44653222fe9fc1c0925f18e0796f99d3fc7ac8e8f4e1c84785009ee8b1ed",
+    "src/supertonic_3_mlx/duration_predictor.py": "ba3f74800f62a0a2651dc74395320b5732b71e19163f20ec56ffee8ae05b61e3",
+    "src/supertonic_3_mlx/pipeline.py": "c104b5e4adeaca7ca617030df52a06b8708cdfa29c0a03d61fb8d07ffd0a51cd",
+    "src/supertonic_3_mlx/text_encoder.py": "513dfddd385316eeece8c29145ec5a16736602178a5cc810e042d04ab0c44797",
+    "src/supertonic_3_mlx/vector_estimator.py": "7e5ba006dae7ec4b63b52617b02c34bd60449928ba7cb24590d84429442b340e",
+    "src/supertonic_3_mlx/vocoder.py": "eb1c1b9d6afb3391b01117c41ee6982ab22873d9c7b97adb6d99d5889a05b3ec",
+    "src/supertonic_3_mlx/weights.py": "5cd2dab1769a01ecb8d95e5d0edbaa66025522f325683f17af8f9fc642220b7e",
+}
+
+
+def speech_platform_key() -> tuple:
+    machine = platform.machine()
+    machine = {"aarch64": "aarch64", "arm64": "arm64" if platform.system() == "Darwin" else "aarch64",
+               "amd64": "AMD64" if WINDOWS else "x86_64", "x86_64": "x86_64"}.get(machine.lower(), machine)
+    return platform.system(), machine
+
+
+def _macos_major() -> int:
+    try:
+        return int(platform.mac_ver()[0].split(".")[0])
+    except (ValueError, IndexError):
+        return 0
+
+
+def _windows_nvidia_present() -> bool:
+    """지금 붙어 있는 NVIDIA GPU 가 있는지. 레지스트리(windows_gpus)는 빠진 GPU 도 계속 보여 줘서 nvidia-smi 로 본다."""
+    return "GPU 0:" in _command_output(["nvidia-smi", "-L"], timeout=10)
+
+
+def _intel_gpu_present() -> bool:
+    """Intel GPU 와 OpenVINO 가 쓸 OpenCL 런타임(intel-opencl-icd)이 다 있는지. 런타임이 없으면 OpenVINO 는
+    CPU 로만 돌아(Intel J5005 실측) 받을 이유가 없다."""
+    if not glob.glob("/etc/OpenCL/vendors/*intel*.icd"):
+        return False
+    for path in glob.glob("/sys/class/drm/renderD*/device/vendor"):
+        try:
+            if Path(path).read_text().strip().lower() == "0x8086":
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def speech_backend_candidates(preference: str = "auto") -> list:
+    """이 기기에서 시험할 추론 방식, 먼저 시험할 것부터. 마지막은 늘 CPU 다. 받을 Python 이 없는 기기는 빈 목록."""
+    key = speech_platform_key()
+    if key not in SPEECH_PYTHON_BUILDS:
+        return []
+    system, machine = key
+    if system == "Darwin" and machine == "arm64" and _macos_major() >= 14:
+        found = ["mlx"]
+    elif system == "Windows" and _windows_nvidia_present():
+        found = ["cuda"]
+    elif system == "Windows" and windows_gpus():
+        found = ["directml"]
+    elif system == "Linux" and machine == "x86_64" and _intel_gpu_present():
+        found = ["openvino"]
+    else:
+        found = []
+    found.append("cpu")
+    if preference in found:
+        return [preference] if preference == "cpu" else [preference, "cpu"]
+    return found
+
+
+def speech_package_set(candidates: list) -> str:
+    return candidates[0] if candidates else "cpu"
+
+
+def speech_requirements(package_set: str) -> str:
+    """pip --require-hashes 용 요구 사항 파일 내용."""
+    lines = []
+    for requirement in SPEECH_PACKAGE_SETS[package_set]:
+        hashes = " ".join("--hash=sha256:%s" % digest for digest in SPEECH_WHEELS[requirement])
+        lines.append("%s %s" % (requirement, hashes))
+    return "\n".join(lines) + "\n"
+
+
+def _download_verified(url: str, target: Path, expected: str, attempts: int = 3) -> None:
+    partial = target.with_name(target.name + ".part")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    for attempt in range(1, attempts + 1):
+        try:
+            _download(url, partial)
+            actual = _sha256_file(partial)
+            if actual != expected:
+                raise AgentError("체크섬이 다릅니다: %s (%s)" % (target.name, actual))
+            os.replace(str(partial), str(target))
+            return
+        except (OSError, AgentError, http.client.HTTPException) as exc:
+            try:
+                partial.unlink()
+            except OSError:
+                pass
+            if attempt == attempts:
+                raise AgentError("받지 못했습니다: %s — %s" % (url, exc))
+            time.sleep(5 * attempt)
+
+
+def _safe_extract_tar(archive: Path, target: Path) -> None:
+    """압축을 풀되 폴더 밖을 가리키는 항목(절대 경로·..·폴더 밖 링크)은 거절한다."""
+    root = target.resolve()
+    with tarfile.open(archive) as bundle:
+        members = bundle.getmembers()
+        for member in members:
+            destination = (root / member.name).resolve()
+            if root != destination and root not in destination.parents:
+                raise AgentError("압축 파일에 폴더 밖 경로가 있습니다: %s" % member.name)
+            if member.issym() or member.islnk():
+                link = (destination.parent / member.linkname).resolve() if member.issym() \
+                    else (root / member.linkname).resolve()
+                if root != link and root not in link.parents:
+                    raise AgentError("압축 파일에 폴더 밖 링크가 있습니다: %s" % member.name)
+            if member.isdev():
+                raise AgentError("압축 파일에 장치 파일이 있습니다: %s" % member.name)
+        bundle.extractall(str(root), members=members)
+
+
+def speech_runtime_id(package_set: str) -> str:
+    build = SPEECH_PYTHON_BUILDS[speech_platform_key()]
+    seed = "%s|%s|%s|%s" % (SPEECH_PYTHON_RELEASE, build[1], package_set, speech_requirements(package_set))
+    return hashlib.sha256(seed.encode()).hexdigest()[:12]
+
+
+def speech_runtime_python(runtime: Path) -> Path:
+    return runtime / "python" / ("python.exe" if WINDOWS else "bin/python3")
+
+
+def prepare_speech_runtime(root: Path, package_set: str, progress=log) -> Path:
+    """고정한 Python 과 패키지를 <폴더>/speech/runtime-<id> 에 준비하고 그 Python 경로를 돌려준다."""
+    key = speech_platform_key()
+    if key not in SPEECH_PYTHON_BUILDS:
+        raise AgentError("이 플랫폼(%s %s)에는 음성 합성용 Python 빌드가 없습니다" % key)
+    runtime = root / ("runtime-" + speech_runtime_id(package_set))
+    python = speech_runtime_python(runtime)
+    if (runtime / ".installed").is_file() and python.is_file():
+        return python
+    shutil.rmtree(str(runtime), ignore_errors=True)
+    runtime.mkdir(parents=True, exist_ok=True)
+    triple, expected = SPEECH_PYTHON_BUILDS[key]
+    archive = root / "python.tar.gz"
+    progress("음성 합성: Python %s 받는 중" % SPEECH_PYTHON_VERSION)
+    _download_verified(SPEECH_PYTHON_URL % (SPEECH_PYTHON_RELEASE, SPEECH_PYTHON_VERSION, SPEECH_PYTHON_RELEASE,
+                                            triple), archive, expected)
+    try:
+        _safe_extract_tar(archive, runtime)
+    finally:
+        archive.unlink()
+    if not python.is_file():
+        raise AgentError("받은 Python 묶음에 실행 파일이 없습니다")
+    requirements = runtime / "requirements.txt"
+    requirements.write_text(speech_requirements(package_set), encoding="utf-8")
+    progress("음성 합성: 추론 패키지 설치 중(%s)" % package_set)
+    result = subprocess.run(
+        [str(python), "-I", "-m", "pip", "install", "--quiet", "--no-cache-dir", "--disable-pip-version-check",
+         "--no-deps", "--only-binary", ":all:", "--require-hashes", "-r", str(requirements)],
+        capture_output=True, text=True, timeout=1800, **POPEN_FLAGS)
+    if result.returncode != 0:
+        raise AgentError("추론 패키지를 설치하지 못했습니다: %s" % (result.stderr or result.stdout).strip()[-400:])
+    (runtime / ".installed").write_text(package_set + "\n", encoding="utf-8")
+    for old in root.glob("runtime-*"):
+        if old != runtime:
+            shutil.rmtree(str(old), ignore_errors=True)
+    return python
+
+
+def prepare_speech_model(root: Path, progress=log) -> Path:
+    target = root / "models" / SPEECH_MODEL_REVISION
+    marker = target / ".verified"
+    if marker.is_file():
+        return target
+    progress("음성 합성: 모델 받는 중 — %s@%s(약 400MB)" % (SPEECH_MODEL_REPOSITORY, SPEECH_MODEL_REVISION[:12]))
+    for name, expected in SPEECH_MODEL_FILES.items():
+        path = target / name
+        if path.is_file() and _sha256_file(path) == expected:
+            continue
+        _download_verified("https://huggingface.co/%s/resolve/%s/%s" % (
+            SPEECH_MODEL_REPOSITORY, SPEECH_MODEL_REVISION, name), path, expected)
+    marker.write_text(SPEECH_MODEL_REVISION + "\n", encoding="utf-8")
+    for old in (root / "models").iterdir():
+        if old != target:
+            shutil.rmtree(str(old), ignore_errors=True)
+    return target
+
+
+def prepare_speech_mlx_port(root: Path, progress=log) -> Path:
+    """MLX 포트의 코드를 <폴더>/speech/mlx-port-<rev> 에 받는다. 이 폴더가 worker 의 import 경로다."""
+    target = root / ("mlx-port-" + SPEECH_MLX_PORT_REVISION[:12])
+    marker = target / ".verified"
+    if marker.is_file():
+        return target
+    progress("음성 합성: MLX 포트 코드 받는 중(%s)" % SPEECH_MLX_PORT_REPOSITORY)
+    for name, expected in SPEECH_MLX_PORT_FILES.items():
+        local = target / (name[len("src/"):] if name.startswith("src/") else name)
+        if local.is_file() and _sha256_file(local) == expected:
+            continue
+        _download_verified("https://huggingface.co/%s/resolve/%s/%s" % (
+            SPEECH_MLX_PORT_REPOSITORY, SPEECH_MLX_PORT_REVISION, name), local, expected)
+    marker.write_text(SPEECH_MLX_PORT_REVISION + "\n", encoding="utf-8")
+    for old in root.glob("mlx-port-*"):
+        if old != target:
+            shutil.rmtree(str(old), ignore_errors=True)
+    return target
+
+
+def speech_slots_for(aggregate_realtime: float) -> int:
+    """측정한 처리량(동시에 돌렸을 때 1초에 만드는 음성 초)으로 받을 낭독자 수."""
+    try:
+        value = int(float(aggregate_realtime) / SPEECH_DEMAND)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(value, SPEECH_MAX_SLOTS))
+
+
+def speech_parallel_for(backend: str) -> tuple:
+    """(동시 추론 수, 추론 하나의 CPU 스레드). GPU 는 차례로 돌린다. CPU 는 둘을 나눠 돌리면 처리량이
+    한 번에 하나보다 크다(M1 8코어: 1개 실시간 5.1배, 동시 4개 합계 9.4배, 2026-12-07)."""
+    if backend != "cpu":
+        return 1, 0
+    cores = os.cpu_count() or 2
+    parallel = 2 if cores >= 4 else 1
+    return parallel, max(1, cores // parallel)
+
+
+class SpeechWorker:
+    """speech-worker 프로세스 하나(127.0.0.1 무작위 포트, 무작위 토큰)."""
+
+    def __init__(self, python: Path, model_dir: Path, backend: str, ffmpeg: str, mlx_port=None,
+                 steps: int = SPEECH_DEFAULT_STEPS):
+        self.python, self.model_dir, self.backend = python, model_dir, backend
+        self.ffmpeg, self.mlx_port, self.steps = ffmpeg, mlx_port, steps
+        self.token = secrets.token_urlsafe(24)
+        self.proc = None
+        self.port = None
+        self.health = {}
+
+    def start(self, timeout: float = SPEECH_WORKER_START_SEC) -> dict:
+        parallel, threads = speech_parallel_for(self.backend)
+        command = [str(self.python), "-I", str(Path(__file__).resolve()), "speech-worker",
+                   "--models", str(self.model_dir), "--backend", self.backend, "--port", "0",
+                   "--steps", str(self.steps), "--slots", str(parallel), "--ffmpeg", self.ffmpeg]
+        if not WINDOWS:
+            command.append("--exit-with-parent")      # Windows 는 작업 개체(windows_end_with_agent)가 같이 끝낸다
+        if threads:
+            command += ["--threads", str(threads)]
+        if self.mlx_port:
+            command += ["--mlx-port", str(self.mlx_port)]
+        env = dict(os.environ, SHYNI_SPEECH_TOKEN=self.token, PYTHONIOENCODING="utf-8")
+        self.proc = subprocess.Popen(command, stdin=subprocess.DEVNULL if WINDOWS else subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, **POPEN_FLAGS)
+        if WINDOWS:
+            windows_end_with_agent(self.proc)
+        ready = threading.Event()
+        lines = []
+
+        def read_output():
+            failing = False                  # 오류 추적은 줄마다 남기지 않고 마지막 줄을 시작 실패 이유로 쓴다
+            for raw in iter(self.proc.stdout.readline, b""):
+                line = raw.decode("utf-8", "replace").strip()
+                if line.startswith("{") and '"speech_worker"' in line and not ready.is_set():
+                    try:
+                        self.health = json.loads(line)
+                        self.port = int(self.health["port"])
+                    except (ValueError, KeyError, TypeError):
+                        continue
+                    ready.set()
+                elif line:
+                    lines.append(line)
+                    del lines[:-20]
+                    failing = failing or line.startswith("Traceback")
+                    if not failing:
+                        log("음성 작업자(%s): %s" % (self.backend, line[:300]))
+                    elif not raw.startswith((b" ", b"\t")) and not line.startswith("Traceback"):
+                        log("음성 작업자(%s) 오류: %s" % (self.backend, line[:300]))
+            ready.set()
+
+        threading.Thread(target=read_output, name="speech-worker-output", daemon=True).start()
+        deadline = time.monotonic() + timeout
+        while not ready.wait(0.5):
+            if time.monotonic() > deadline:
+                self.stop()
+                raise AgentError("음성 작업자가 %d초 안에 준비되지 않았습니다" % timeout)
+        if self.port is None:
+            self.stop()
+            raise AgentError("음성 작업자를 시작하지 못했습니다(%s): %s" % (
+                self.backend, (lines[-1] if lines else "출력 없음")[-300:]))
+        return self.health
+
+    @property
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None and self.port is not None
+
+    def synthesize(self, text: str, voice=None, rate: float = 1.0, lang=None,
+                   timeout: float = SPEECH_REQUEST_TIMEOUT_SEC) -> tuple:
+        """(오디오, content-type, 길이 ms, 합성 ms)."""
+        if not self.alive:
+            raise AgentError("음성 작업자가 멈춰 있습니다")
+        body = json.dumps({"text": text, "voice": voice, "rate": rate, "lang": lang}).encode()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        try:
+            conn.request("POST", "/synthesize", body=body, headers={
+                "Content-Type": "application/json", "X-Speech-Token": self.token})
+            response = conn.getresponse()
+            data = response.read()
+        except (OSError, http.client.HTTPException) as exc:
+            raise AgentError("음성 작업자 연결 실패: %s" % exc)
+        finally:
+            conn.close()
+        if response.status != 200:
+            raise AgentError("음성 합성 실패(%d): %s" % (response.status, _detail(data)))
+        return (data, response.getheader("Content-Type") or "audio/mpeg",
+                int(response.getheader("X-Speech-Duration-Ms") or 0),
+                int(response.getheader("X-Synthesis-Ms") or 0))
+
+    def stop(self) -> None:
+        proc, self.proc = self.proc, None
+        self.port = None
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()        # --exit-with-parent: 입력이 닫히면 스스로 끝난다
+            else:
+                proc.terminate()          # Windows
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def measure_speech(worker, parallel: int, texts=SPEECH_SAMPLE_TEXTS) -> dict:
+    """실제 요청(합성 + MP3)으로 잰다: 차례로 하나씩, 그리고 parallel 이 2 이상이면 동시에.
+
+    realtime_factor 는 한 번에 하나일 때, aggregate 는 동시에 돌릴 때 1초에 만드는 음성 초다. 데우는 문장부터
+    실시간보다 느리면(낭독자 한 명도 못 따라감) 더 재지 않는다."""
+    started = time.monotonic()
+    _data, _type, warm_ms, _took = worker.synthesize(texts[1])                     # 데우기
+    warm = time.monotonic() - started
+    if warm_ms and warm_ms / 1000 < warm:
+        rate = round(warm_ms / 1000 / max(0.001, warm), 2)
+        return {"realtime_factor": rate, "aggregate": rate, "median_ms": int(warm * 1000), "max_ms": int(warm * 1000)}
+    walls, audio = [], 0.0
+    for text in texts:
+        started = time.monotonic()
+        _data, _type, duration_ms, _took = worker.synthesize(text)
+        walls.append(time.monotonic() - started)
+        audio += duration_ms / 1000
+    serial = audio / max(0.001, sum(walls))
+    aggregate = serial
+    # GPU 는 추론을 하나씩 돌리지만 MP3 인코딩·전달은 그사이에 겹친다 — 그래서 GPU 도 요청을 겹쳐 재야 실제 처리량이 나온다.
+    parallel = max(parallel, 2)
+    if parallel > 1:
+        results, errors = [], []
+
+        def one(text):
+            try:
+                results.append(worker.synthesize(text)[2] / 1000)
+            except AgentError as exc:
+                errors.append(exc)
+
+        started = time.monotonic()
+        threads = [threading.Thread(target=one, args=(texts[(index + 1) % len(texts)],))
+                   for index in range(parallel * 2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        if not errors:
+            aggregate = max(serial, sum(results) / max(0.001, time.monotonic() - started))
+    ordered = sorted(walls)
+    return {"realtime_factor": round(serial, 2), "aggregate": round(aggregate, 2),
+            "median_ms": int(ordered[len(ordered) // 2] * 1000), "max_ms": int(ordered[-1] * 1000)}
+
+
+class SpeechService:
+    """이 에이전트의 음성 합성: 준비(런타임·모델·측정), 작업자 프로세스, 낭독 예약, 문장 요청.
+
+    - 붙은 서버 가운데 하나라도 이 러너의 음성 합성을 켜면(poll 응답의 speech: true) 준비를 시작한다. 이 기기
+      설정이 speech=off 면 하지 않는다. 다 끄면 작업자를 내려 메모리를 돌려준다(받아 둔 파일은 남긴다).
+    - 여러 추론 방식(GPU·CPU)을 실제 요청으로 재서 처리량이 큰 쪽을 쓴다. 고른 방식과 측정값은
+      speech/state.json 에 남겨, 다시 시작할 때는 그 방식만 다시 잰다.
+    - 낭독 슬롯은 이 기기가 센다: 예약은 여기서 받거나 거절하고, poll 마다 총 슬롯·다른 서버의 예약 수를 알린다.
+      변환 작업이 돌면 그만큼 슬롯을 줄인다(speech_slots_with_video).
+    """
+
+    def __init__(self, agent):
+        self.agent = agent
+        self.lock = threading.Lock()
+        self.wanted = {}                 # 서버(링크) → 그 서버가 이 러너의 음성 합성을 켰는지
+        self.state = "off"               # off | preparing | ready | failed | unsupported | slow
+        self.detail = ""                 # 준비 중 단계 또는 실패 이유(본문은 들어가지 않는다)
+        self.backend = None
+        self.measured = {}
+        self.worker = None
+        self.leases = {}                 # 예약 번호 → [링크, 만료 시각]
+        self.failed_at = 0.0
+        self.thread = None
+        self.served = 0
+        self.failures = 0
+        self.recent = []                 # (합성 초, 받기→올리기 초, 성공) — 1분마다 요약해 남긴다(본문 없음)
+        self.logged_at = time.monotonic()
+        self.measured_at = 0.0
+        self.last_used = time.monotonic()
+        self.remeasuring = False
+
+    @property
+    def config(self):
+        return self.agent.config
+
+    @property
+    def root(self) -> Path:
+        return self.config.home / "speech"
+
+    @property
+    def allowed(self) -> bool:
+        return str(self.config.data.get("speech") or "auto") != "off"
+
+    # ── 서버가 켜고 끄기 ─────────────────────────────────────────────
+    def want(self, link, wanted: bool) -> None:
+        with self.lock:
+            self.wanted[link] = bool(wanted)
+            anyone = any(value for key, value in self.wanted.items() if key in self.agent.links)
+            start = (anyone and self.allowed and self.state in ("off", "failed", "slow")
+                     and (self.state == "off" or time.monotonic() - self.failed_at > SPEECH_RETRY_AFTER_SEC)
+                     and (self.thread is None or not self.thread.is_alive()))
+            if start:
+                self.state, self.detail = "preparing", "준비 시작"
+                self.thread = threading.Thread(target=self._prepare, name="speech-prepare", daemon=True)
+            stop = not anyone and self.state == "ready" and not self.leases
+        if start:
+            self.thread.start()
+        elif stop:
+            self._shut_down("음성 합성을 켠 서버가 없어 작업자를 내립니다")
+
+    def _shut_down(self, why: str) -> None:
+        with self.lock:
+            worker, self.worker = self.worker, None
+            self.state, self.detail = "off", ""
+        if worker is not None:
+            log(why)
+            worker.stop()
+
+    def _progress(self, text: str) -> None:
+        self.detail = text
+        log(text)
+
+    def _prepare(self) -> None:
+        try:
+            self._prepare_inner()
+        except Exception as exc:          # 받기·설치·장치 오류 — 30분 뒤 다시 시도한다
+            with self.lock:
+                self.state, self.detail = "failed", str(exc)[:300]
+                self.failed_at = time.monotonic()
+            log("음성 합성을 준비하지 못했습니다: %s (%d분 뒤 다시 시도)" % (exc, SPEECH_RETRY_AFTER_SEC // 60))
+        self.agent.tell_others(None)
+
+    def _prepare_inner(self) -> None:
+        preference = str(self.config.data.get("speech_backend") or "auto")
+        candidates = speech_backend_candidates(preference)
+        if not candidates:
+            with self.lock:
+                self.state, self.detail = "unsupported", "이 기기 종류(%s %s)는 음성 합성을 지원하지 않습니다" \
+                    % speech_platform_key()
+            log(self.detail)
+            return
+        root = self.root
+        root.mkdir(parents=True, exist_ok=True)
+        try:
+            free = shutil.disk_usage(str(root)).free
+        except OSError:
+            free = None
+        if free is not None and free < SPEECH_MIN_FREE_BYTES and not (root / "models" / SPEECH_MODEL_REVISION).is_dir():
+            raise AgentError("%s 에 여유 공간이 부족합니다(%dMB, 1.5GB 필요)" % (root, free // 1048576))
+        package_set = speech_package_set(candidates)
+        python = prepare_speech_runtime(root, package_set, self._progress)
+        model_dir = prepare_speech_model(root, self._progress)
+        mlx_port = prepare_speech_mlx_port(root, self._progress) if "mlx" in candidates else None
+        # 시작할 때마다 후보를 모두 잰다. 지난 선택을 다시 쓰면 GPU 를 바꾼 기기(Windows: 내장 GPU 만 있을 때
+        # CPU 를 고른 뒤 RTX 3060 Ti 를 꽂음)가 계속 CPU 를 쓴다 — Windows 레지스트리는 빠진 GPU 도 계속 보여 줘서 하드웨어가
+        # 바뀐 것을 알 수 없었다. 실시간보다 느린 후보는 데우는 문장 하나로 끝내 시작이 길어지지 않게 한다.
+        best = None
+        for backend in candidates:
+            self._progress("음성 합성: %s 시험 중" % SPEECH_BACKEND_LABELS.get(backend, backend))
+            worker = SpeechWorker(python, model_dir, backend, self.agent.ffmpeg, mlx_port)
+            try:
+                worker.start()
+                measured = measure_speech(worker, speech_parallel_for(backend)[0])
+            except Exception as exc:
+                worker.stop()
+                log("음성 합성: %s 를 쓸 수 없습니다 — %s" % (SPEECH_BACKEND_LABELS.get(backend, backend), exc))
+                continue
+            log("음성 합성: %s 실시간 %.1f배(동시 %.1f배), 문장 중앙값 %.2f초" % (
+                SPEECH_BACKEND_LABELS.get(backend, backend), measured["realtime_factor"], measured["aggregate"],
+                measured["median_ms"] / 1000))
+            if best is None or measured["aggregate"] > best[1]["aggregate"]:
+                if best is not None:
+                    best[2].stop()
+                best = (backend, measured, worker)
+            else:
+                worker.stop()
+        if best is None:
+            # 받아 둔 파일이 망가졌을 수 있다(정리 프로그램이 일부를 지운 실례가 있다). 다음 시도는 Python·패키지를
+            # 다시 깔고 모델 해시를 다시 확인하게 표시를 지운다.
+            for marker in (root / ("runtime-" + speech_runtime_id(package_set)) / ".installed",
+                           model_dir / ".verified"):
+                try:
+                    marker.unlink()
+                except OSError:
+                    pass
+            raise AgentError("쓸 수 있는 추론 방식이 없습니다(다음에는 런타임을 다시 받아 확인합니다)")
+        backend, measured, worker = best
+        self._save_state(package_set, backend, measured, preference)
+        slots = self._measured_slots(measured)
+        with self.lock:
+            retired = [self.worker]
+            self.worker = worker
+            self.backend, self.measured = backend, measured
+            self.measured_at = self.last_used = time.monotonic()
+            if slots <= 0:
+                # 받을 낭독자가 없으면 작업자를 내려 메모리를 돌려주고, 바쁜 때 잰 것일 수 있어 30분 뒤 다시 잰다.
+                retired.append(worker)
+                self.worker = None
+                self.state, self.failed_at = "slow", time.monotonic()
+                self.detail = "이 기기는 음성 합성이 너무 느립니다(실시간 %.1f배)" % measured["aggregate"]
+            else:
+                self.state, self.detail = "ready", ""
+        for item in retired:
+            if item is not None:
+                item.stop()
+        log("음성 합성 준비 완료: %s, 낭독 슬롯 %d" % (SPEECH_BACKEND_LABELS.get(backend, backend), slots)
+            if slots > 0 else self.detail)
+
+    def _save_state(self, package_set: str, backend: str, measured: dict, preference: str = "auto") -> None:
+        state = {"runtime": speech_runtime_id(package_set), "agent": __version__, "model": SPEECH_MODEL_REVISION,
+                 "backend": backend, "measured": measured, "preference": preference}
+        try:
+            (self.root / "state.json").write_text(json.dumps(state), encoding="utf-8")
+        except OSError:
+            pass
+
+    # ── 슬롯 ─────────────────────────────────────────────────────────
+    def _measured_slots(self, measured=None) -> int:
+        configured = self.config.data.get("speech_slots")
+        if configured:
+            return max(1, min(int(configured), SPEECH_MAX_SLOTS))
+        return speech_slots_for((measured or self.measured).get("aggregate"))
+
+    def total_slots(self) -> int:
+        """지금 받을 수 있는 낭독자 수 — 변환 작업이 돌면 그만큼 줄인다."""
+        if self.state != "ready":
+            return 0
+        with self.agent.lock:
+            video = len(self.agent.jobs)
+        return speech_slots_with_video(self._measured_slots(), self.backend, video, self.agent.total_slots())
+
+    def _expire(self, now: float) -> None:
+        for lease_id in [key for key, (_link, expires) in self.leases.items() if expires <= now]:
+            del self.leases[lease_id]
+
+    def leases_for(self, link) -> list:
+        with self.lock:
+            self._expire(time.monotonic())
+            return [key for key, (owner, _expires) in self.leases.items() if owner is link]
+
+    def _maybe_remeasure(self) -> None:
+        """한가할 때(예약·변환 없음 10분) 지난 측정이 오래됐으면 짧게 다시 잰다."""
+        now = time.monotonic()
+        with self.lock:
+            due = (self.state == "ready" and self.worker is not None and not self.leases and not self.remeasuring
+                   and now - self.measured_at > SPEECH_REMEASURE_SEC and now - self.last_used > 600)
+            if not due:
+                return
+            with self.agent.lock:
+                if self.agent.jobs:
+                    return
+            self.remeasuring = True
+        threading.Thread(target=self._remeasure, name="speech-remeasure", daemon=True).start()
+
+    def _remeasure(self) -> None:
+        try:
+            worker, backend = self.worker, self.backend
+            measured = measure_speech(worker, speech_parallel_for(backend)[0], SPEECH_SAMPLE_TEXTS[:4])
+            before = self._measured_slots()
+            with self.lock:
+                if self.worker is worker:
+                    self.measured, self.measured_at = measured, time.monotonic()
+            after = self._measured_slots()
+            if after != before:
+                log("음성 합성 다시 측정: 실시간 %.1f배(동시 %.1f배) — 낭독 슬롯 %d → %d" % (
+                    measured["realtime_factor"], measured["aggregate"], before, after))
+        except Exception as exc:
+            log("음성 합성 다시 측정 실패: %s" % exc)
+            with self.lock:
+                self.measured_at = time.monotonic()
+        finally:
+            self.remeasuring = False
+        self.agent.tell_others(None)
+
+    def report(self, link) -> dict:
+        self._maybe_remeasure()
+        with self.lock:
+            self._expire(time.monotonic())
+            mine = [key for key, (owner, _expires) in self.leases.items() if owner is link]
+            elsewhere = len(self.leases) - len(mine)
+            state, detail, backend, measured = self.state, self.detail, self.backend, dict(self.measured)
+        if not self.allowed:
+            state, detail = "disabled", "이 기기에서 음성 합성을 껐습니다(configure --speech auto 로 켭니다)"
+        report = {"state": state, "detail": detail[:300], "leases": mine, "busy_elsewhere": elsewhere}
+        if state == "ready":
+            info = self.agent.info
+            report.update({
+                "backend": backend, "label": SPEECH_BACKEND_LABELS.get(backend, backend),
+                "device": speech_device_name(backend, info),
+                "voices": list(SPEECH_VOICES), "steps": SPEECH_DEFAULT_STEPS,
+                "slots": self.total_slots(), "measured_slots": self._measured_slots(),
+                "realtime_factor": measured.get("realtime_factor"), "aggregate": measured.get("aggregate"),
+                "median_ms": measured.get("median_ms"),
+            })
+        return report
+
+    # ── 서버의 명령 ──────────────────────────────────────────────────
+    def handle(self, link, command: dict) -> None:
+        kind = command.get("type")
+        lease_id = str(command.get("lease") or "")
+        if not _SPEECH_ID_RE.fullmatch(lease_id):
+            return
+        if kind == "speech_lease":
+            threading.Thread(target=self._lease, args=(link, lease_id), name="speech-lease", daemon=True).start()
+        elif kind == "speech_release":
+            with self.lock:
+                entry = self.leases.get(lease_id)
+                if entry is not None and entry[0] is link:
+                    del self.leases[lease_id]
+            self.agent.tell_others(link)
+        elif kind == "speak":
+            request_id = str(command.get("id") or "")
+            if _SPEECH_ID_RE.fullmatch(request_id):
+                threading.Thread(target=self._speak, args=(link, lease_id, request_id, command),
+                                 name="speech-request", daemon=True).start()
+
+    def _take(self, link, lease_id: str) -> tuple:
+        now = time.monotonic()
+        with self.lock:
+            self._expire(now)
+            entry = self.leases.get(lease_id)
+            if entry is not None:
+                if entry[0] is not link:
+                    return False, "다른 서버의 예약 번호입니다"
+                entry[1] = now + SPEECH_LEASE_TTL_SEC
+                self.last_used = now
+                return True, ""
+            if self.state != "ready" or self.worker is None:
+                return False, "음성 합성을 쓸 수 없습니다(%s)" % self.state
+        limit = self.total_slots()
+        with self.lock:
+            if len(self.leases) >= limit:
+                return False, "이 기기의 낭독 슬롯(%d)이 찼습니다" % limit
+            self.leases[lease_id] = [link, now + SPEECH_LEASE_TTL_SEC]
+            self.last_used = now
+        return True, ""
+
+    def _lease(self, link, lease_id: str) -> None:
+        accepted, why = self._take(link, lease_id)
+        try:
+            link.api.call("POST", "/transcode-agent/speech/leases/%s" % lease_id,
+                          {"accepted": accepted, "error": why}, timeout=15)
+        except AgentError:
+            pass
+        if accepted:
+            self.agent.tell_others(link)
+
+    def _record(self, synthesis: float, total: float, ok: bool) -> None:
+        with self.lock:
+            self.recent.append((synthesis, total, ok))
+            if time.monotonic() - self.logged_at < 60:
+                return
+            recent, self.recent, self.logged_at = self.recent, [], time.monotonic()
+        done = sorted(item for item in recent if item[2])
+        if done:
+            synth = sorted(item[0] for item in done)[len(done) // 2]
+            whole = sorted(item[1] for item in done)[len(done) // 2]
+            log("음성 합성 최근 1분: %d문장, 합성 중앙값 %.2f초, 받기→올리기 중앙값 %.2f초%s" % (
+                len(done), synth, whole, ", 실패 %d" % (len(recent) - len(done)) if len(recent) > len(done) else ""))
+        else:
+            log("음성 합성 최근 1분: 실패 %d" % len(recent))
+
+    def _speak(self, link, lease_id: str, request_id: str, command: dict) -> None:
+        received = time.monotonic()
+        text = str(command.get("text") or "")[:SPEECH_MAX_TEXT]
+        voice = command.get("voice") if command.get("voice") in SPEECH_VOICES else None
+        try:
+            rate = min(2.0, max(0.5, float(command.get("rate") or 1.0)))
+        except (TypeError, ValueError):
+            rate = 1.0
+        lang = command.get("lang") if isinstance(command.get("lang"), str) else None
+        try:
+            accepted, why = self._take(link, lease_id)        # 문장마다 예약을 늘린다(재시작 뒤엔 다시 잡는다)
+            if not accepted and self.state != "ready":
+                raise AgentError(why)
+            worker = self.worker
+            if worker is None:
+                raise AgentError("음성 작업자가 없습니다")
+            audio, content_type, duration_ms, took_ms = worker.synthesize(text, voice, rate, lang)
+        except Exception as exc:
+            self.failures += 1
+            self._record(0.0, time.monotonic() - received, False)
+            if self.worker is not None and not self.worker.alive:
+                self._restart_worker()
+            try:
+                link.api.call("POST", "/transcode-agent/speech/%s/failed" % request_id,
+                              {"error": str(exc)[:300]}, timeout=15)
+            except AgentError:
+                pass
+            return
+        self.served += 1
+        try:
+            status, _headers, data = link.api.request(
+                "PUT", "/transcode-agent/speech/%s" % request_id, body=audio, timeout=30, headers={
+                    "Content-Type": content_type, "X-Speech-Duration-Ms": str(duration_ms),
+                    "X-Synthesis-Ms": str(took_ms)})
+            if status != 410:
+                Api.decode(status, data)
+            self._record(took_ms / 1000, time.monotonic() - received, True)
+        except AgentError as exc:
+            self._record(took_ms / 1000, time.monotonic() - received, False)
+            log("음성 결과를 %s 에 올리지 못했습니다: %s" % (link.label, exc))
+
+    def _restart_worker(self) -> None:
+        """작업자가 죽었으면 다시 준비한다(파일은 받아 두었으니 시작·측정만)."""
+        with self.lock:
+            if self.state != "ready" or (self.thread is not None and self.thread.is_alive()):
+                return
+            log("음성 작업자가 멈췄습니다. 다시 시작합니다")
+            self.state, self.detail = "preparing", "작업자 다시 시작"
+            self.thread = threading.Thread(target=self._prepare, name="speech-prepare", daemon=True)
+        self.thread.start()
+
+    def drop_link(self, link) -> None:
+        """서버가 사라지거나 등록이 풀렸다 — 그 서버의 예약을 지운다."""
+        with self.lock:
+            for lease_id in [key for key, (owner, _expires) in self.leases.items() if owner is link]:
+                del self.leases[lease_id]
+            self.wanted.pop(link, None)
+
+    def close(self) -> None:
+        with self.lock:
+            worker, self.worker = self.worker, None
+        if worker is not None:
+            worker.stop()
+
+
+def speech_device_name(backend, info: dict) -> str:
+    """관리자 화면에 보일 장치 이름. Windows 는 GPU 목록에 빠진 장치까지 있어 CUDA 면 NVIDIA 것만 고른다."""
+    if backend == "cpu":
+        return info.get("cpu") or ""
+    names = [name.strip() for name in str(info.get("gpu") or "").split(",") if name.strip()]
+    if backend == "cuda":
+        names = [name for name in names if "nvidia" in name.lower()] or names
+    names = [name for name in names if "remote display" not in name.lower()] or names
+    return ", ".join(names)
+
+
+def speech_slots_with_video(speech_slots: int, backend, video_jobs: int, video_slots: int) -> int:
+    """변환 작업이 돌 때 남길 낭독 슬롯. 변환의 CPU 디코딩·스케일과 음성의 텍스트 인코더·MP3 인코딩이 같은
+    코어를 나눠 쓴다. CPU 추론은 변환 슬롯을 채운 비율만큼(전부 차면 0), GPU 추론은 그 절반만큼 줄인다
+    (M1 실측: 1080p→720p 2편을 같이 돌리면 MLX 처리량 −25%, CPU 추론 −64%, 변환 속도는 그대로)."""
+    if speech_slots <= 0 or video_jobs <= 0:
+        return max(0, speech_slots)
+    share = min(1.0, video_jobs / max(1, video_slots)) * SPEECH_VIDEO_WEIGHT.get(backend, 1.0)
+    return max(0, int(speech_slots * (1.0 - share)))
+
+
 class ServerLink:
     """이 러너가 붙어 있는 Shyni 서버 하나. 서버마다 따로 등록하고 따로 작업을 기다린다."""
 
@@ -3347,6 +4735,7 @@ class Agent:
             find_rclone(data.get("rclone")), data.get("rclone_config"), config.tmp_dir,
         ) if self.rclone_remotes else None
         self.proxy = SourceProxy(None, self.rclone)
+        self.speech = SpeechService(self)
         self.running = True
         self.restart_requested = False     # 서비스(Windows)로 돌 때 다른 명령이 다시 시작을 요청함
 
@@ -3376,10 +4765,15 @@ class Agent:
             "recommended_slots": self.total_slots(), "busy_elsewhere": elsewhere,
             "temp_dir": str(tmp_dir), "temp_free_bytes": free,
             "jobs": mine, "wait": wait,
+            # 0.7.0: 음성 합성(책 읽어주기 서버 음성) 상태와 이 서버의 낭독 예약. 예전 서버는 무시한다.
+            "speech": self.speech.report(link),
         }
 
     def handle(self, link, command: dict) -> None:
         kind = command.get("type")
+        if kind in ("speech_lease", "speech_release", "speak"):
+            self.speech.handle(link, command)
+            return
         if kind == "warm":
             self.proxy.warm(link, command, getattr(self, "rclone_remotes", ()))
             return
@@ -3425,6 +4819,7 @@ class Agent:
             log("%s: %s — 그 서버의 작업 %d개를 멈춥니다" % (link.label, why, len(jobs)))
         for job in jobs:
             job.stop()
+        self.speech.drop_link(link)
 
     def job_finished(self, job) -> None:
         with self.lock:
@@ -3456,6 +4851,8 @@ class Agent:
                     "이 기기에서 update 를 실행하거나 서버를 올리세요."
                     % (link.label, reply.get("protocol"), PROTOCOL_VERSION))
             return False
+        # 이 서버가 이 러너의 음성 합성을 켰는지(0.7.0+ 서버만 보낸다). 켠 서버가 하나라도 있으면 준비한다.
+        self.speech.want(link, reply.get("speech") is True)
         for command in reply.get("commands") or []:
             if isinstance(command, dict):
                 self.handle(link, command)
@@ -3492,6 +4889,7 @@ class Agent:
             job.stop()
         for job in list(self.jobs.values()):
             job.join(timeout=5)
+        self.speech.close()
         if self.rclone is not None:
             self.rclone.close()
         return 0
@@ -3963,6 +5361,7 @@ def command_status(args) -> int:
         print("  서버     : %s — 러너 %s (#%s)" % (entry.get("url"), entry.get("name"), entry.get("runner_id")))
     slots = max(1, int(config.data["slots"])) if config.data.get("slots") else recommended_slots(caps)
     _describe(caps, config.data["ffmpeg"], slots, config.tmp_dir, usable_rclone_remotes(config.data))
+    print("  음성 합성: %s" % describe_speech_config(config))
     if WINDOWS:
         print("  서비스   : %s, %s (로그: %s)" % (
             "시작 프로그램에 등록됨" if windows_autostart_command() else "등록 안 됨",
@@ -3996,12 +5395,48 @@ def command_configure(args) -> int:
             config.data["slots"] = int(args.slots)
         else:
             config.data.pop("slots", None)
+    apply_speech_options(config, args)
     config.save()
     print("저장했습니다.")
     print("  rclone   : %s" % (", ".join(usable_rclone_remotes(config.data)) or "쓰지 않음"))
     print("  총 슬롯  : %s" % (config.data.get("slots") or "추천값"))
+    print("  음성 합성: %s" % describe_speech_config(config))
     _restart_service(config.home)
     return 0
+
+
+def apply_speech_options(config: Config, args) -> None:
+    if getattr(args, "speech", None):
+        config.data["speech"] = args.speech
+    if getattr(args, "speech_slots", None) is not None:
+        if args.speech_slots > 0:
+            config.data["speech_slots"] = min(int(args.speech_slots), SPEECH_MAX_SLOTS)
+        else:
+            config.data.pop("speech_slots", None)
+    if getattr(args, "speech_backend", None):
+        if args.speech_backend == "auto":
+            config.data.pop("speech_backend", None)
+        else:
+            config.data["speech_backend"] = args.speech_backend
+
+
+def describe_speech_config(config: Config) -> str:
+    if str(config.data.get("speech") or "auto") == "off":
+        return "끔(configure --speech auto 로 켭니다)"
+    parts = ["서버가 켜면 준비"]
+    try:
+        state = json.loads((config.home / "speech" / "state.json").read_text(encoding="utf-8"))
+        measured = state.get("measured") or {}
+        parts.append("지난 측정 %s 실시간 %s배(동시 %s배)" % (
+            SPEECH_BACKEND_LABELS.get(state.get("backend"), state.get("backend")),
+            measured.get("realtime_factor"), measured.get("aggregate")))
+    except (OSError, ValueError, AttributeError):
+        pass
+    if config.data.get("speech_backend"):
+        parts.append("추론 방식 고정 %s" % config.data["speech_backend"])
+    if config.data.get("speech_slots"):
+        parts.append("낭독 슬롯 %s" % config.data["speech_slots"])
+    return ", ".join(parts)
 
 
 def command_update(args) -> int:
@@ -4240,6 +5675,10 @@ def command_uninstall(args) -> int:
 
 
 def main(argv=None) -> int:
+    arguments = sys.argv[1:] if argv is None else list(argv)
+    if arguments[:1] == ["speech-worker"]:
+        # 음성 작업자: 에이전트가 speech/ 의 Python(numpy·onnxruntime 등이 있는)으로 띄운다.
+        return speech_worker_main(arguments[1:], prefix="[speech]")
     parser = argparse.ArgumentParser(description="Shyni 트랜스코딩 에이전트")
     parser.add_argument("--version", action="version", version="shyni-transcode-agent " + __version__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -4278,6 +5717,11 @@ def main(argv=None) -> int:
     configure = with_dir("configure", "이 기기의 설정 바꾸기(rclone 리모트·작업 상한)")
     add_rclone_options(configure)
     configure.add_argument("--slots", type=int, help="총 동시 작업 수(0 이면 추천값으로)")
+    configure.add_argument("--speech", choices=("auto", "off"),
+                           help="음성 합성: auto(서버가 켜면 준비, 기본) | off(이 기기에서는 하지 않음)")
+    configure.add_argument("--speech-slots", type=int, help="이 기기가 받을 낭독자 수(0 이면 측정값으로)")
+    configure.add_argument("--speech-backend", choices=("auto",) + SPEECH_BACKENDS,
+                           help="음성 합성 추론 방식(기본 auto: GPU·CPU 를 재서 빠른 쪽)")
     configure.set_defaults(handler=command_configure)
     remove = with_dir("remove-server", "서버 하나와의 연결 지우기")
     remove.add_argument("--url", required=True, help="지울 Shyni 서버 주소")
@@ -4287,7 +5731,7 @@ def main(argv=None) -> int:
     service.add_argument("action", choices=("install", "uninstall"))
     service.set_defaults(handler=command_service)
 
-    args = parser.parse_args(argv)
+    args = parser.parse_args(arguments)
     try:
         return args.handler(args)
     except AgentError as exc:

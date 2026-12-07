@@ -20,6 +20,10 @@ from types import SimpleNamespace
 
 import shyni_transcode_agent as agent
 
+# 가짜 rclone·uname·python 을 셔뱅 스크립트로 만들어 실행하는 시험은 POSIX 에서만 돈다(Windows 는 그런 파일을 실행하지
+# 못한다 — WinError 193). 실제 Windows 동작은 WindowsSupportTests 와 실기기로 본다.
+posix_only = unittest.skipIf(os.name == "nt", "셔뱅 스크립트로 만든 가짜 실행 파일을 쓴다(POSIX 전용)")
+
 JOB_ID = "0123456789abcdef0123456789abcdef"
 
 
@@ -88,7 +92,7 @@ class SpecTests(unittest.TestCase):
         self.assertEqual(args.count("-i"), 1)
         self.assertEqual(args[args.index("-ss") + 1], "90.500")
         self.assertIn("-allow_sw", args)
-        self.assertTrue(args[-1].startswith("/work/job/"))
+        self.assertEqual(os.path.commonpath([args[-1], "/work/job"]), os.path.normpath("/work/job"))
         self.assertIn("min(ih,480)", args[args.index("-vf") + 1])
 
     def test_recommended_slots_follow_who_decodes(self):
@@ -103,16 +107,17 @@ class SpecTests(unittest.TestCase):
 
     def test_systemd_unit_has_an_unquoted_working_directory(self):
         # A quoted WorkingDirectory is "not absolute" to systemd; the unit then never starts.
+        from pathlib import PurePosixPath          # systemd 는 Linux 전용 — 어느 OS 에서 시험해도 POSIX 경로로
         text = agent.systemd_unit_text(
             ["/usr/bin/python3", "/root/shyni transcoder/agent/shyni_transcode_agent.py", "run", "--dir", "/root/50%"],
-            Path("/root/50%"), system_wide=True)
+            PurePosixPath("/root/50%"), system_wide=True)
         lines = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
         self.assertEqual(lines["WorkingDirectory"], "/root/50%%")
         self.assertEqual(lines["ExecStart"], '"/usr/bin/python3" "/root/shyni transcoder/agent/shyni_transcode_agent.py" '
                                              '"run" "--dir" "/root/50%%"')
         self.assertEqual(lines["WantedBy"], "multi-user.target")
         self.assertEqual(dict(line.split("=", 1) for line in agent.systemd_unit_text(
-            ["x"], Path("/home/u/a"), system_wide=False).splitlines() if "=" in line)["WantedBy"], "default.target")
+            ["x"], PurePosixPath("/home/u/a"), system_wide=False).splitlines() if "=" in line)["WantedBy"], "default.target")
 
     def test_update_lets_the_new_code_rewrite_the_linux_service(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -547,6 +552,7 @@ http.server.ThreadingHTTPServer((host, int(port)), Handler).serve_forever()
 ''' % sys.executable
 
 
+@posix_only
 class RcloneSourceTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -845,6 +851,7 @@ class SlowServer:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
 
+@posix_only
 class ServerFirstTests(unittest.TestCase):
     """Until the runner's rclone has found the file's folder (4-8 s for a new folder), or when it
     fails, the server that gave the job sends the bytes; reading moves to rclone at a byte boundary
@@ -1419,7 +1426,7 @@ class ServerListTests(unittest.TestCase):
         config = agent.Config(self.home)
         self.assertEqual(config.servers, [
             {"url": "https://one.example", "token": "old", "runner_id": 4, "name": "box"}])
-        self.assertEqual((config.data["ffmpeg"], str(config.tmp_dir)), ("/opt/ffmpeg", "/work"))
+        self.assertEqual((config.data["ffmpeg"], config.tmp_dir), ("/opt/ffmpeg", Path("/work")))
         self.assertNotIn("token", config.data)
 
 
@@ -1725,15 +1732,16 @@ class WindowsSupportTests(unittest.TestCase):
     def test_service_check_reads_only_what_the_new_agent_wrote(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, agent.AGENT_LOG)
-            path.write_text("old run\n", encoding="utf-8")
+            path.write_bytes("old run\n".encode())           # 줄바꿈을 바이트로 — Windows 의 텍스트 모드는 \r\n 을 쓴다
             offset = path.stat().st_size
-            with open(path, "a", encoding="utf-8") as out:
+            with open(path, "a", encoding="utf-8", newline="\n") as out:
                 out.write("에이전트 %s 시작: 서버=…\n" % agent.__version__)
             self.assertEqual(agent._read_log_from(path, offset), "에이전트 %s 시작: 서버=…\n" % agent.__version__)
-            path.write_text("new\n", encoding="utf-8")       # 로그를 새로 시작해 offset 보다 짧다
+            path.write_bytes(b"new\n")                        # 로그를 새로 시작해 offset 보다 짧다
             self.assertEqual(agent._read_log_from(path, offset), "new\n")
 
 
+@posix_only
 class InstallScriptTests(unittest.TestCase):
     """install.sh 가 OS 를 보고 Python 과 경로를 고르는지 — uname·cygpath·python 을 바꿔 끼워 본다."""
 
@@ -1783,6 +1791,427 @@ class InstallScriptTests(unittest.TestCase):
             str(folder / "agent" / "shyni_transcode_agent.py"), "install", "--dir", str(folder),
             "--url", "https://shyni.example", "--token", "shr_x", "--tmp", "/d/scratch",
         ])
+
+
+class BridgeSegmentTests(unittest.TestCase):
+    """0.6.8: 정해진 길이만 만드는 변환(이음 조각), AAC 샘플레이트, 360 단계."""
+
+    def test_spec_accepts_duration_and_sample_rate(self):
+        spec = agent.clean_spec({"mode": "video", "duration_ms": 2989, "audio_sample_rate_hz": 44100})
+        self.assertEqual((spec["duration_ms"], spec["audio_sample_rate_hz"]), (2989, 44100))
+        old_server = agent.clean_spec({"mode": "video"})
+        self.assertIsNone(old_server["duration_ms"])
+        self.assertIsNone(old_server["audio_sample_rate_hz"])
+        self.assertIsNone(agent.clean_spec({"mode": "video", "duration_ms": -5})["duration_ms"])
+        self.assertIsNone(agent.clean_spec({"mode": "video", "audio_sample_rate_hz": 4000})["audio_sample_rate_hz"])
+
+    def test_hls_args_limit_duration_and_resample_aac(self):
+        args = agent.build_hls_args(
+            "ffmpeg", "in.mkv", agent.MODE_VIDEO, out_dir="/tmp/out", start_ms=13000,
+            audio_compatible=False, audio_bitrate_kbps=128, audio_output_max_channels=2,
+            max_height=480, duration_ms=2989, audio_sample_rate_hz=44100,
+        )
+        self.assertEqual(args[args.index("-t") + 1], "2.989")
+        self.assertEqual(args[args.index("-ar") + 1], "44100")
+        self.assertLess(args.index("-t"), args.index("-f"))
+        plain = agent.build_hls_args("ffmpeg", "in.mkv", agent.MODE_VIDEO, out_dir="/tmp/out")
+        self.assertNotIn("-t", plain)
+        self.assertNotIn("-ar", plain)
+
+    def test_copied_audio_ignores_sample_rate(self):
+        args = agent.build_transcode_args(
+            "ffmpeg", "in.mkv", agent.MODE_VIDEO, audio_compatible=True, audio_sample_rate_hz=44100)
+        self.assertNotIn("-ar", args)
+
+    def test_360_has_its_own_bitrate_cap(self):
+        self.assertEqual(agent._h264_bitrate_for(360), "800k")
+        self.assertEqual(agent._h264_bitrate_for(480), "1500k")
+
+
+class FakeSpeechWorker:
+    """speech-worker 대신: 받은 문장을 기억하지 않고 길이만 센다."""
+
+    def __init__(self, fail=None):
+        self.fail, self.requests, self.alive = fail, 0, True
+
+    def synthesize(self, text, voice=None, rate=1.0, lang=None, timeout=60):
+        self.requests += 1
+        if self.fail:
+            raise agent.AgentError(self.fail)
+        return b"ID3" + str(len(text)).encode(), "audio/mpeg", 2500, 120
+
+    def stop(self):
+        self.alive = False
+
+
+class SpeechTests(unittest.TestCase):
+    """0.7.0: 책 읽어주기 서버 음성 — 서버가 켜면 준비, 낭독 예약은 이 기기가 센다, 본문은 남기지 않는다."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        config = agent.Config(Path(self.tmp.name))
+        config.data.update({"ffmpeg": "/opt/ffmpeg", "slots": 2, "servers": [
+            {"url": "https://one.example", "token": "a", "runner_id": 1, "name": "box"},
+            {"url": "https://two.example", "token": "b", "runner_id": 7, "name": "box"},
+        ]})
+        self.saved = agent.detect_capabilities, agent.machine_info, agent.Job, agent.SpeechService._prepare
+        agent.detect_capabilities = lambda ffmpeg, preference="auto": dict(CAPS)
+        agent.machine_info = lambda: {"os": "test", "gpu": "Apple M1", "cpu": "Apple M1"}
+        agent.Job = FakeJob
+        self.prepared = []
+        agent.SpeechService._prepare = lambda service: self.prepared.append(service)
+        self.agent = agent.Agent(config)
+        self.one, self.two = self.agent.links
+        for link in self.agent.links:
+            link.api = FakeApi()
+            link.api.called = []
+        self.speech = self.agent.speech
+
+    def tearDown(self):
+        self.agent.running = False
+        agent.detect_capabilities, agent.machine_info, agent.Job, agent.SpeechService._prepare = self.saved
+        self.agent.proxy.server.shutdown()
+        self.tmp.cleanup()
+
+    def ready(self, slots=3, worker=None):
+        self.speech.state, self.speech.backend = "ready", "mlx"
+        self.speech.measured = {"realtime_factor": 14.0, "aggregate": slots * agent.SPEECH_DEMAND, "median_ms": 330}
+        self.speech.worker = worker or FakeSpeechWorker()
+
+    def wait_for(self, check):
+        deadline = time.monotonic() + 5
+        while not check() and time.monotonic() < deadline:
+            threading.Event().wait(0.01)
+        self.assertTrue(check())
+
+    def test_text_preparation_is_the_reference_input(self):
+        import unicodedata
+        self.assertEqual(agent.speech_language_for("안녕하세요"), "ko")
+        self.assertEqual(agent.speech_language_for("こんにちは"), "ja")
+        self.assertEqual(agent.speech_language_for("안녕", "en-US"), "en")
+        self.assertEqual(agent.speech_normalize("“따옴표” — 문장 , 끝", "ko"),
+                         unicodedata.normalize("NFKD", '<ko>"따옴표" - 문장, 끝.</ko>'))
+        self.assertEqual(agent.speech_chunks("가" * 70 + ". " + "나" * 70 + ".", "ko"), ["가" * 70 + ".", "나" * 70 + "."])
+        self.assertEqual(agent.speech_chunks("가" * 200 + ".", "ko"), ["가" * 200 + "."])
+
+    def test_preparation_starts_only_when_a_server_turns_speech_on(self):
+        self.agent._apply(self.one, {"protocol": agent.PROTOCOL_VERSION, "commands": []})   # 예전 서버: 키 없음
+        self.assertEqual((self.speech.state, self.prepared), ("off", []))
+        self.agent._apply(self.one, {"protocol": agent.PROTOCOL_VERSION, "commands": [], "speech": True})
+        self.wait_for(lambda: self.prepared)
+        self.assertEqual(self.speech.state, "preparing")
+        self.agent._apply(self.two, {"protocol": agent.PROTOCOL_VERSION, "commands": [], "speech": True})
+        self.assertEqual(len(self.prepared), 1)                       # 한 번만 준비한다
+
+    def test_the_owner_can_switch_speech_off_on_this_device(self):
+        self.agent.config.data["speech"] = "off"
+        self.agent._apply(self.one, {"protocol": agent.PROTOCOL_VERSION, "commands": [], "speech": True})
+        self.assertEqual(self.prepared, [])
+        self.assertEqual(self.agent.report(self.one)["speech"]["state"], "disabled")
+
+    def test_worker_is_released_when_no_server_wants_speech(self):
+        worker = FakeSpeechWorker()
+        self.ready(worker=worker)
+        self.speech.wanted = {self.one: True}
+        self.speech.want(self.one, False)
+        self.assertEqual((self.speech.state, self.speech.worker, worker.alive), ("off", None, False))
+
+    def test_report_tells_each_server_the_device_total_and_the_others_share(self):
+        self.ready(slots=3)
+        self.speech._take(self.one, "lease-one-1")
+        self.speech._take(self.two, "lease-two-1")
+        mine, theirs = self.agent.report(self.one)["speech"], self.agent.report(self.two)["speech"]
+        self.assertEqual((mine["state"], mine["backend"], mine["slots"]), ("ready", "mlx", 3))
+        self.assertEqual((mine["leases"], mine["busy_elsewhere"]), (["lease-one-1"], 1))
+        self.assertEqual((theirs["leases"], theirs["busy_elsewhere"]), (["lease-two-1"], 1))
+        self.assertEqual(mine["voices"], list(agent.SPEECH_VOICES))
+        self.assertEqual(mine["device"], "Apple M1")
+
+    def test_the_device_counts_leases_across_servers(self):
+        self.ready(slots=2)
+        self.agent.handle(self.one, {"type": "speech_lease", "lease": "lease-one-1"})
+        self.agent.handle(self.two, {"type": "speech_lease", "lease": "lease-two-1"})
+        self.agent.handle(self.one, {"type": "speech_lease", "lease": "lease-one-2"})   # 기기가 찼다
+        def decisions(link):
+            return {path.rsplit("/", 1)[-1]: body["accepted"] for _m, path, body in link.api.called
+                    if "/speech/leases/" in path}
+        self.wait_for(lambda: len(decisions(self.one)) == 2 and len(decisions(self.two)) == 1)
+        self.assertEqual(decisions(self.one), {"lease-one-1": True, "lease-one-2": False})
+        self.assertEqual(decisions(self.two), {"lease-two-1": True})
+        self.agent.handle(self.two, {"type": "speech_release", "lease": "lease-two-1"})
+        self.agent.handle(self.one, {"type": "speech_release", "lease": "lease-two-1"})  # 남의 예약은 못 푼다
+        self.assertEqual(self.speech.leases_for(self.two), [])
+        self.assertTrue(self.speech._take(self.one, "lease-one-3")[0])                  # 풀린 자리는 누구나
+
+    def test_leases_lapse_and_vanish_with_their_server(self):
+        self.ready(slots=4)
+        self.speech._take(self.one, "lease-one-1")
+        self.speech._take(self.two, "lease-two-1")
+        self.agent.stop_jobs(self.two, "서버 응답이 없습니다")
+        self.assertEqual(sorted(self.speech.leases), ["lease-one-1"])
+        self.speech.leases["lease-one-1"][1] = time.monotonic() - 1
+        self.assertEqual(self.speech.leases_for(self.one), [])
+
+    def test_not_ready_refuses_leases(self):
+        self.assertEqual(self.speech._take(self.one, "lease-one-1"),
+                         (False, "음성 합성을 쓸 수 없습니다(off)"))
+
+    def test_a_sentence_is_synthesized_and_uploaded_without_logging_the_text(self):
+        self.ready()
+        self.speech._take(self.one, "lease-one-1")
+        uploads = []
+
+        def request(method, path, *, body=None, headers=None, timeout=60.0):
+            uploads.append((method, path, body, headers))
+            return 204, {}, b""
+
+        self.one.api.request = request
+        secret_text = "아무도 모르는 책 본문 한 문장."
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            self.agent.handle(self.one, {"type": "speak", "id": "request-0001", "lease": "lease-one-1",
+                                         "text": secret_text, "voice": "M1", "rate": 1.25, "lang": "ko"})
+            self.wait_for(lambda: uploads)
+        method, path, body, headers = uploads[0]
+        self.assertEqual((method, path), ("PUT", "/transcode-agent/speech/request-0001"))
+        self.assertEqual(body, b"ID3" + str(len(secret_text)).encode())
+        self.assertEqual(headers["Content-Type"], "audio/mpeg")
+        self.assertEqual(headers["X-Speech-Duration-Ms"], "2500")
+        self.assertNotIn(secret_text, output.getvalue())
+        self.assertFalse(list(Path(self.tmp.name).rglob("*")) and any(
+            secret_text in item.read_text(errors="ignore") for item in Path(self.tmp.name).rglob("*") if item.is_file()))
+
+    def test_a_failed_sentence_is_reported_to_the_server(self):
+        self.ready(worker=FakeSpeechWorker(fail="GPU 메모리 부족"))
+        self.speech._take(self.one, "lease-one-1")
+        self.agent.handle(self.one, {"type": "speak", "id": "request-0002", "lease": "lease-one-1", "text": "문장"})
+        self.wait_for(lambda: any(path.endswith("/failed") for _m, path, _b in self.one.api.called))
+        failure = [body for _m, path, body in self.one.api.called if path.endswith("/failed")][0]
+        self.assertIn("GPU 메모리 부족", failure["error"])
+
+    def test_malformed_ids_are_ignored(self):
+        self.ready()
+        self.agent.handle(self.one, {"type": "speech_lease", "lease": "../../x"})
+        self.agent.handle(self.one, {"type": "speak", "id": "x", "lease": "lease-one-1", "text": "a"})
+        threading.Event().wait(0.1)
+        self.assertEqual((self.speech.leases, self.one.api.called), ({}, []))
+
+    def test_video_jobs_take_speech_slots_cpu_more_than_gpu(self):
+        self.assertEqual(agent.speech_slots_with_video(4, "cpu", 0, 6), 4)
+        self.assertEqual(agent.speech_slots_with_video(4, "cpu", 3, 6), 2)
+        self.assertEqual(agent.speech_slots_with_video(4, "cpu", 6, 6), 0)
+        self.assertEqual(agent.speech_slots_with_video(4, "mlx", 3, 6), 3)
+        self.assertEqual(agent.speech_slots_with_video(4, "mlx", 6, 6), 2)
+        self.ready(slots=4)
+        self.agent.jobs = {"a": SimpleNamespace(id="a", link=self.two), "b": SimpleNamespace(id="b", link=self.two)}  # 변환 2편, 총 슬롯 2(설정)
+        self.assertEqual(self.agent.report(self.one)["speech"]["slots"], 2)
+        self.agent.jobs = {}
+
+    def test_slots_come_from_the_measured_throughput(self):
+        self.assertEqual(agent.speech_slots_for(16.6), 8)
+        self.assertEqual(agent.speech_slots_for(1.9), 0)
+        self.assertEqual(agent.speech_slots_for(500), agent.SPEECH_MAX_SLOTS)
+        self.assertEqual(agent.speech_slots_for(None), 0)
+        self.ready(slots=5)
+        self.agent.config.data["speech_slots"] = 2
+        self.assertEqual(self.speech.total_slots(), 2)
+
+    def test_idle_device_is_measured_again_and_slots_follow(self):
+        worker = FakeSpeechWorker()
+        self.ready(slots=2, worker=worker)
+        self.speech.measured_at = self.speech.last_used = time.monotonic() - agent.SPEECH_REMEASURE_SEC - 1
+        self.speech._take(self.one, "lease-one-1")          # 낭독 중에는 재지 않는다
+        self.speech.last_used = time.monotonic() - 601
+        self.agent.report(self.one)
+        self.assertEqual(worker.requests, 0)
+        self.speech.leases.clear()
+        self.agent.report(self.one)
+        self.wait_for(lambda: not self.speech.remeasuring and worker.requests)
+        self.assertGreater(self.speech.measured["aggregate"], 4)    # 가짜 작업자는 아주 빠르다
+        self.assertGreater(self.speech.total_slots(), 2)
+
+    def test_every_start_measures_every_candidate(self):
+        candidates = ["mlx", "cpu"]
+        tried = []
+
+        class Worker(FakeSpeechWorker):
+            def __init__(self, python, model_dir, backend, ffmpeg, mlx_port=None, steps=5):
+                super().__init__()
+                tried.append(backend)
+
+            def start(self):
+                return {}
+
+        root = Path(self.tmp.name) / "speech"
+        root.mkdir(parents=True, exist_ok=True)
+        patches = [mock.patch.object(agent, "speech_backend_candidates", side_effect=lambda pref: [pref] if pref == "cpu" else candidates),
+                   mock.patch.object(agent, "prepare_speech_runtime", return_value=Path("/py")),
+                   mock.patch.object(agent, "prepare_speech_model", return_value=Path("/m")),
+                   mock.patch.object(agent, "prepare_speech_mlx_port", return_value=Path("/p")),
+                   mock.patch.object(agent, "SpeechWorker", Worker)]
+        for item in patches:
+            item.start()
+        try:
+            self.agent.config.data["speech_backend"] = "cpu"
+            self.speech._prepare_inner()
+            self.assertEqual(tried, ["cpu"])
+            self.agent.config.data.pop("speech_backend")
+            tried.clear()
+            self.speech._prepare_inner()
+            self.assertEqual(tried, ["mlx", "cpu"])        # 고정을 풀면 다시 모두 잰다
+            tried.clear()
+            self.speech._prepare_inner()
+            self.assertEqual(tried, ["mlx", "cpu"])        # 시작할 때마다 모두 잰다(GPU 를 바꾼 기기)
+        finally:
+            for item in patches:
+                item.stop()
+            self.speech.close()
+
+    def test_a_broken_runtime_is_reinstalled_next_time(self):
+        root = Path(self.tmp.name) / "speech"
+        runtime = root / ("runtime-" + agent.speech_runtime_id("mlx"))
+        model = root / "models" / agent.SPEECH_MODEL_REVISION
+        for marker in (runtime / ".installed", model / ".verified"):
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text("x")
+
+        class Broken(FakeSpeechWorker):
+            def __init__(self, *args, **kwargs):
+                super().__init__()
+
+            def start(self):
+                raise agent.AgentError("python.exe 가 없습니다")
+
+        with mock.patch.object(agent, "speech_backend_candidates", return_value=["mlx", "cpu"]), \
+                mock.patch.object(agent, "prepare_speech_runtime", return_value=runtime / "python" / "bin" / "python3"), \
+                mock.patch.object(agent, "prepare_speech_model", return_value=model), \
+                mock.patch.object(agent, "prepare_speech_mlx_port", return_value=root / "port"), \
+                mock.patch.object(agent, "SpeechWorker", Broken):
+            with self.assertRaises(agent.AgentError):
+                self.speech._prepare_inner()
+        self.assertFalse((runtime / ".installed").exists())
+        self.assertFalse((model / ".verified").exists())
+
+    def test_a_backend_slower_than_realtime_is_not_measured_further(self):
+        class Slow(FakeSpeechWorker):
+            def synthesize(self, text, voice=None, rate=1.0, lang=None, timeout=60):
+                self.requests += 1
+                time.sleep(0.05)
+                return b"ID3", "audio/mpeg", 10, 50            # 0.01초 분량에 0.05초
+
+        worker = Slow()
+        measured = agent.measure_speech(worker, 2)
+        self.assertEqual(worker.requests, 1)
+        self.assertLess(measured["aggregate"], 1)
+        self.assertEqual(agent.speech_slots_for(measured["aggregate"]), 0)
+
+    def test_measurement_uses_real_requests(self):
+        worker = FakeSpeechWorker()
+        measured = agent.measure_speech(worker, 1)                 # GPU 도 겹쳐 잰다(MP3 인코딩이 겹치므로)
+        self.assertEqual(worker.requests, 1 + len(agent.SPEECH_SAMPLE_TEXTS) + 4)
+        self.assertEqual(agent.speech_device_name("cuda", {"gpu": "Intel(R) UHD Graphics 630, Microsoft Remote Display Adapter, NVIDIA GeForce RTX 3060 Ti"}),
+                         "NVIDIA GeForce RTX 3060 Ti")
+        self.assertEqual(agent.speech_device_name("directml", {"gpu": "AMD Radeon RX 7600, Microsoft Remote Display Adapter"}),
+                         "AMD Radeon RX 7600")
+        self.assertGreater(measured["realtime_factor"], 1)
+        self.assertGreaterEqual(measured["aggregate"], measured["realtime_factor"])
+
+    def test_backends_follow_the_hardware(self):
+        cases = [
+            (("Darwin", "arm64"), {"mac": "15.1"}, ["mlx", "cpu"]),
+            (("Darwin", "arm64"), {"mac": "13.6"}, ["cpu"]),
+            (("Windows", "AMD64"), {"gpus": [("nvidia", "RTX")], "nvidia": True}, ["cuda", "cpu"]),
+            (("Windows", "AMD64"), {"gpus": [("nvidia", "RTX"), ("intel", "UHD")]}, ["directml", "cpu"]),
+            (("Windows", "AMD64"), {"gpus": []}, ["cpu"]),
+            (("Linux", "x86_64"), {"intel": True}, ["openvino", "cpu"]),
+            (("Linux", "x86_64"), {"intel": False}, ["cpu"]),
+            (("Linux", "aarch64"), {}, ["cpu"]),
+            (("FreeBSD", "amd64"), {}, []),
+        ]
+        for key, extra, expected in cases:
+            with self.subTest(key=key, extra=extra), \
+                    mock.patch.object(agent, "speech_platform_key", return_value=key), \
+                    mock.patch.object(agent.platform, "system", return_value=key[0]), \
+                    mock.patch.object(agent.platform, "mac_ver", return_value=(extra.get("mac", ""), ("", "", ""), "")), \
+                    mock.patch.object(agent, "windows_gpus", return_value=extra.get("gpus", [])), \
+                    mock.patch.object(agent, "_intel_gpu_present", return_value=extra.get("intel", False)), \
+                    mock.patch.object(agent, "_windows_nvidia_present", return_value=extra.get("nvidia", False)):
+                self.assertEqual(agent.speech_backend_candidates(), expected)
+        with mock.patch.object(agent, "speech_platform_key", return_value=("Darwin", "arm64")), \
+                mock.patch.object(agent.platform, "mac_ver", return_value=("15.1", ("", "", ""), "")):
+            self.assertEqual(agent.speech_backend_candidates("cpu"), ["cpu"])
+
+    def test_openvino_needs_the_opencl_runtime(self):
+        with mock.patch.object(agent.glob, "glob", side_effect=lambda pattern: [] if "OpenCL" in pattern else ["x"]):
+            self.assertFalse(agent._intel_gpu_present())
+
+    def test_pinned_packages_cover_every_set(self):
+        for name, requirements in agent.SPEECH_PACKAGE_SETS.items():
+            text = agent.speech_requirements(name)
+            for requirement in requirements:
+                self.assertRegex(text, r"(?m)^%s( --hash=sha256:[0-9a-f]{64})+$" % requirement.replace(".", r"\."))
+        for build in agent.SPEECH_PYTHON_BUILDS.values():
+            self.assertRegex(build[1], r"^[0-9a-f]{64}$")
+        for digest in list(agent.SPEECH_MODEL_FILES.values()) + list(agent.SPEECH_MLX_PORT_FILES.values()):
+            self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
+    def test_archives_cannot_write_outside_the_runtime_folder(self):
+        import tarfile
+        for name, kind, link in (("../evil", tarfile.REGTYPE, ""), ("/abs", tarfile.REGTYPE, ""),
+                                 ("python/link", tarfile.SYMTYPE, "../../outside")):
+            with self.subTest(name=name):
+                archive = Path(self.tmp.name) / "bad.tar.gz"
+                with tarfile.open(archive, "w:gz") as bundle:
+                    info = tarfile.TarInfo(name)
+                    info.type, info.linkname = kind, link
+                    bundle.addfile(info, io.BytesIO(b"") if kind == tarfile.REGTYPE else None)
+                target = Path(self.tmp.name) / "runtime"
+                target.mkdir(exist_ok=True)
+                with self.assertRaises(agent.AgentError):
+                    agent._safe_extract_tar(archive, target)
+
+    def test_windows_worker_is_not_tied_to_stdin(self):
+        """Windows 에서 표준 입력을 기다리는 스레드가 있으면 작업자가 시작하지 못했다 — 작업 개체로 묶는다."""
+        launched = {}
+
+        class Proc:
+            pid, stdin = 4242, None
+
+            def __init__(self, command, **kwargs):
+                launched.update(command=command, **kwargs)
+                self.stdout = io.BytesIO(b'{"speech_worker": true, "port": 5000}\n')
+
+            def poll(self):
+                return None
+
+        for windows in (True, False):
+            with self.subTest(windows=windows), mock.patch.object(agent, "WINDOWS", windows), \
+                    mock.patch.object(agent.subprocess, "Popen", Proc), \
+                    mock.patch.object(agent, "windows_end_with_agent") as tied:
+                worker = agent.SpeechWorker(Path("/py"), Path("/m"), "directml", "ffmpeg")
+                worker.start(timeout=5)
+                self.assertEqual("--exit-with-parent" in launched["command"], not windows)
+                self.assertEqual(launched["stdin"], agent.subprocess.DEVNULL if windows else agent.subprocess.PIPE)
+                self.assertEqual(tied.called, windows)
+
+    def test_speech_worker_subcommand_is_routed_before_the_cli(self):
+        with mock.patch.object(agent, "speech_worker_main", return_value=0) as worker:
+            self.assertEqual(agent.main(["speech-worker", "--models", "/m", "--backend", "mlx"]), 0)
+        worker.assert_called_once_with(["--models", "/m", "--backend", "mlx"], prefix="[speech]")
+
+    def test_config_written_with_a_bom_still_loads(self):
+        path = Path(self.tmp.name) / "config.json"
+        path.write_bytes(b"\xef\xbb\xbf" + json.dumps({"servers": [], "speech_slots": 4}).encode())
+        self.assertEqual(agent.Config(Path(self.tmp.name)).data["speech_slots"], 4)
+
+    def test_configure_saves_speech_options(self):
+        args = SimpleNamespace(speech="off", speech_slots=3, speech_backend="cpu")
+        agent.apply_speech_options(self.agent.config, args)
+        self.assertEqual({key: self.agent.config.data[key] for key in ("speech", "speech_slots", "speech_backend")},
+                         {"speech": "off", "speech_slots": 3, "speech_backend": "cpu"})
+        agent.apply_speech_options(self.agent.config, SimpleNamespace(speech="auto", speech_slots=0, speech_backend="auto"))
+        self.assertNotIn("speech_slots", self.agent.config.data)
+        self.assertNotIn("speech_backend", self.agent.config.data)
 
 
 if __name__ == "__main__":
